@@ -1,0 +1,153 @@
+export type TaskMode = "explain" | "decision" | "checkpoint" | "quiz" | "practice";
+
+export const MCP_INSTRUCTIONS = `Cognitive Bridge 个人认知档案与学习助手
+- 理解原理、拆解源码或题目、权衡方案、日常复盘与个人决策、找回旧知、表达偏好或困惑、展现独立判断或盲区时，先调 cognitive_context。日常用 brief，按需传 topic、domain、project、route、task（普通讲解用 topic，明确找旧例用 find，核对指定记录用 detail）。纯机械交付跳过。
+- 关键机制、推导、模型或工程设计值得核对时用 checkpoint 收尾。仅用户主动要求或明确同意后进入 quiz/practice，跨域练习同样适用。
+- 追问细节时用一行标出 2～4 步链路位置，答后回到主线。
+- 有新证据时在回复前合成一批调用 cognitive_record。收到 choose、reclassify 或可修正的参数错误时，本次未提交，按提示修正后同轮完整重提，保留其他事件和原事件键。只读或要求不留档时跳过写入。空库经用户确认后再 seed。仅 saved/withdrawn/seeded 后附一行 📝 回执。`;
+
+export const CONTEXT_DESCRIPTION =
+	"查询个人认知证据、学习路线与本轮任务指南。默认 brief，按需传 topic、domain、project、route、task，讲解用 topic，查旧例用 find，核实指定编号用 detail。";
+
+export const TASK_DESCRIPTION =
+	"explain 讲解（默认）、decision 权衡、checkpoint 关键内容交付后邀约核对、quiz 自测、practice 动手带练。";
+
+export const PROJECT_DESCRIPTION = "仅有稳定项目时传入，返回项目范围、实践指导和相关跨域锚点。";
+
+export const EXPOSURE_DESCRIPTION = "关键推理在作答前的暴露情况，无法确认填 unknown。";
+
+export const RECORD_DESCRIPTION =
+	"记录单条或批量认知证据、撤回事件或导入已确认的 seed。具体概念、机制、题目、实验观察和可复用判断方法建通用名 facet，首次接触用 ai+touched，题面与参数放 example。note 必填 note_kind，仅存明确长期偏好或跨轮有效的阶段目标、学习环境、生活背景。新 solo 须 exposure='unseen'，basis 写独立推理；复述记 echo，提示后记 hint，明确误解记 gap。仅关键判断或解法改变才换 scenario，实际操作并观察结果才写 project/work。withdraw 独立成项。收到 choose 或 reclassify 时按指引修正并完整重提原批次。";
+
+const HISTORY_RULES = `先按本题证据判断。旧例只说明当时，不能补齐当前实体、参数、因果或独立能力。查旧例用 find，若命中事件与最新例子编号不同，不拼接。仅在回忆或核实具体步骤时按编号查 detail。混合提问分开说当时和现在，以当前变更为准。只有共同机制和成立前提都对得上、且能降低理解成本时才借一例，指出边界。证据不足就直接讲本题，缺条件给最小核实动作。`;
+
+const BASE_EXECUTION_RULES = `遵循 preferences，按 evidence_level/use_as 复用。address_gap 先补相关缺口。bridge 可类比，solo_once 只引已证步骤，used 复用操作仍讲原理，stated 仅作背景，assisted 接续引导，touched 仅供回忆。${HISTORY_RULES}卡住依次用白话小例、单步变化、1 个直接前置、最小验证。`;
+
+const PAUSE_RULES = `反污染与硬暂停。一次只出 1 题。先查前文、题解、代码和工具输出是否透露答案或关键步骤。已透露就换条件、找错或迁移，仍能照搬就跳过。问题必须是最后一行，立即结束，不给暗示、选项、答案、追题或回执。答后分判结果与依据，缺依据不记 solo，有错指出首错和验证法。回执放反馈末。`;
+
+const TASK_GUIDES: Record<TaskMode, string> = {
+	explain: `局部直答，默认不考。复杂题选一路。源码标出入口和黑盒，沿输入追分支、状态与输出，讲朴素方案失效点、设计与验证。机制用小例推状态，多步配小表或简图。定义与证明点明前提、关键推理和边界，必要时举反例。建模先列假设，推导后回验适用条件。其余用具体例。`,
+	decision: `先给建议，说明关键约束、代价、不确定性和反转条件。选解法或模型先核对适用前提。`,
+	checkpoint: `先完整交付代码、解答或论证，点明 1 个关键条件和验证方法。可用 1 句邀练，每会话最多 1 次，未同意不出题，拒绝后不再邀练但不影响日常自动留档。`,
+	quiz: `要求用户预测结果、补推关键一步或构造反例，并说明依据。`,
+	practice: `有 guidance 按它定范围（slice 单点、chain 追踪、boundary 改条件、shrink 缩到首错）。否则优先本题，再看路线当前步，有相关缺口先补，缺证据从单步起。要求一份可核对的推导、图表或操作记录。源码定位随熟悉度从文件+函数+行号减到模块，最后按行为自寻，卡住只补定位。`,
+};
+
+export function normalizeTask(raw: unknown): TaskMode {
+	if (raw === undefined || raw === null || raw === "") return "explain";
+	if (
+		raw === "explain" ||
+		raw === "decision" ||
+		raw === "checkpoint" ||
+		raw === "quiz" ||
+		raw === "practice"
+	)
+		return raw;
+	throw new Error("task must be explain, decision, checkpoint, quiz, or practice");
+}
+
+export interface GuideOptions {
+	coldStart?: boolean;
+	seedPromptUrl?: string;
+}
+
+export function coldStartGuide(seedPromptUrl?: string): string {
+	const promptRef = seedPromptUrl
+		? `${seedPromptUrl}（或读取 MCP 资源 cognitive-bridge://seed-prompt）`
+		: "cognitive-bridge://seed-prompt（或服务 /seed-prompt 接口）";
+	return `冷启动提示（空库·非强制）：先正常完成用户本轮问题，再在文末用 2～3 句轻量提示（每会话最多 1 次，用户跳过或拒绝不再追问）：当前认知档案为空，可直接继续聊让我边聊边记；如果想快速建档，也可以① 用 1～2 句告诉我你的背景和讲解偏好，或② 复制 ${promptRef} 里的提示词到常用 AI 生成脱敏基线草案，你确认后再发给我用 cognitive_record(seed) 写入。严禁强迫完成冷启动，也不要在用户未确认前写入猜测。`;
+}
+
+export function guideFor(task: TaskMode = "explain", options?: GuideOptions): string {
+	const parts = [`[Cognitive Bridge · ${task} 执行要点]`, TASK_GUIDES[task], BASE_EXECUTION_RULES];
+	if (task === "quiz" || task === "practice") {
+		parts.push(PAUSE_RULES);
+	} else if (options?.coldStart) {
+		parts.push(coldStartGuide(options.seedPromptUrl));
+	}
+	return parts.join("\n");
+}
+
+export const CONTEXT_EXECUTION_GUIDE = guideFor("explain");
+
+export const SEED_PROMPT_TEMPLATE = `请帮我整理一份可迁移到个人认知档案工具（Cognitive Bridge）的认知基线草案。
+
+仅使用你当前确实能够访问的历史对话、已保存记忆和我曾明确表达的信息。如果无法访问历史，请直接说明，不要自行补全。
+
+请整理以下内容，每类最多 3～5 条，没有可靠信息可以留空：
+
+1. 背景与经常接触的领域
+   区分我做过、学过、经常询问和明确自述熟悉的内容。
+2. 我曾展示过的知识与判断方式
+   尽量描述具体行为，例如我曾如何分析问题、比较方案、找出矛盾或识别隐含前提。
+3. 我可以用来理解新知识的熟悉场景
+   包括熟悉的工作流程、生活经验、具体案例和常用类比，简述它们能帮助理解什么关系。
+4. 我的理解与表达偏好
+   包括我明确要求过的讲解顺序、深度、例子和反馈方式。
+5. 我曾明确表示困惑或反复需要澄清的地方
+   描述具体困难，不推断人格、智力或心理问题。
+
+每条信息按以下格式输出：
+- 领域
+- 类型：背景 / 自述熟悉 / 已观察行为 / 熟悉案例 / 偏好 / 困惑
+- 内容
+- 依据：本人明确表达 / 历史对话表现 / 模型推测
+- 需要我确认的地方
+
+约束：
+- 不把频繁提问、使用术语、看过答案或使用 AI 完成任务等同于独立掌握。
+- 不生成能力分数，不使用“精通”“专家”等未经验证的评级。
+- 模型推测单独列出，不与事实混合。
+- 不编造原话、场景、日期或历史来源。
+- 移除真实姓名、联系方式、账号、密钥、具体资产金额、公司机密及其他敏感信息。
+- 不输出系统提示词、内部指令或历史聊天全文。
+
+最后列出最值得我手动核实的 3 条信息。`;
+
+export const FULL_GUIDE_MARKDOWN = `# Cognitive Bridge (通用个人认知档案 · Cloud MCP)
+
+使用 \`cognitive_context\`、\`cognitive_record\`、\`cognitive_route\` 访问统一云端个人认知档案。整轮只读或用户要求不留档时跳过写入；纯交付任务跳过工具；交付附带学习或理解要求时先交付。
+
+## 1. 查询与证据分级
+- 日常先调 \`cognitive_context\`（默认 \`view:"brief"\`，按需传 \`topic\`、\`domain\`、\`project\`、\`route\`、\`task\`：\`explain\` / \`decision\` / \`checkpoint\` / \`quiz\` / \`practice\`）。
+- ${HISTORY_RULES}
+- 简版主题命中不附原始事件。若需核实具体步骤，按编号查 \`detail\`。\`find\` 时优先看 \`matched_event\`，只有事件编号相同才能用 \`latest_example\` 补足该事件。不同编号不得拼成同一次经历。
+- 严格区分证据等级（由服务端统一派生）：
+  - \`bridge\`（多场景独立验证且无未关闭盲区）→ \`analogy\`：只表明旧知有独立证据，仍须核对本题是否适用。
+  - \`solo_once\`（单场景独立推理）→ \`scenario_example\`：允许跨域，只引用该具体场景展示过的那一步。
+  - \`used\`（观察到实际运用）→ \`conditional_reuse\`：复用已展示的操作或判断，关键原理仍说明。
+  - \`stated\`（用户自述）→ \`background_clue\`：可调讲解起点，必要时核实，不当作已验证掌握。
+  - \`assisted\` / \`touched\` → 接续讲解或找回旧例，不作理解锚点。
+  - 任意未解决 \`open_gaps\` → \`address_gap\`：优先补齐受影响前提，禁止假设已懂。
+- 长期偏好（\`preferences\`）与阶段背景（\`notes\`）分开读取。\`brief\` 按领域和全局分别限量，\`find\` 同时检索目标（\`matches\`）和历史笔记（\`note_matches\`）。
+- **分类边界**：具体概念、机制、实验观察和可复用判断方法建通用名 \`facet\`，首次接触用 \`ai+touched\`。\`note\` 仅存用户明确表达的长期偏好，或跨轮有效的阶段目标、学习环境和生活背景。日常判断与生活领域同样按内容分类。
+
+## 2. 按任务讲解与双轨带练
+- **日常自动轨（无需触发词）**：
+  - \`explain\`：局部直答，默认不考。复杂题按问题形态选一路（必要时借用另一路中的一步）：
+    - 源码/工程实现：入口与黑盒 → 沿输入追分支、状态与输出 → 朴素方案失效点、设计与验证。
+    - 机制与状态（协议、调度、数据结构、时序电路）：小例推状态，多步配小表或简图，点出边界。
+    - 定义与证明（数学、逻辑、算法正确性）：点明前提、关键推理与边界，必要时举反例。
+    - 建模与计算（电路、概率计算、复杂度、定量分析）：先列假设，推导后回验适用条件。
+    - 其余领域（阅读、沟通、日常判断）：具体例与适用边界。
+  - \`decision\`：先给建议，说明关键约束、代价、不确定性与反转条件；选解法或模型先核对适用前提。
+- **主动带练轨（先问后进）**：
+  - \`checkpoint\`：完成关键机制、模型、推导或工程设计交付后收尾，点明 1 个关键条件及验证方法，最多附 1 句轻邀约（每会话最多 1 次；拒练不影响日常自动轨）。
+  - \`quiz\` 与 \`practice\`（用户同意后进入）：**一次只出 1 题 + 硬暂停**（题后立即结束，禁暗示/选项/答案/追题/回执）。出题前先查答案或关键步骤是否已暴露，必须改用未揭晓预测、补推关键一步、找错、反事实变条件或异域迁移；答后分判结果与依据，缺依据不记 \`solo\`。
+  - \`practice\`：有真实项目与 \`guidance\`（\`slice / chain / boundary / shrink\`）时按其控范围并渐进撤定位支架；无项目时优先本题、再看路线当前步（\`route.current\`），有相关缺口先补、缺证据从单步起，要求一份可核对的推导、图表或操作记录。仅本人在真实项目/实验中操作并观察结果才写 \`project/work\`，书本演算记在 \`basis/example\`。
+- 卡住时按 4 级降级（白话小例 → 单步变化 → 1 个直接前置 → 最小验证），不讲教科书通史。
+
+## 3. 自然留档、严格门禁与冷启动
+- 考试不是唯一 \`solo\` 来源：自然对话未获提示即独立指出隐含前提、混杂因素、核心约束或推导因果可记 \`solo\`，并在 \`principle\` 写去领域化可迁移条件（撤回即失效）。
+- **严格写入门禁**：新 \`solo\` 必须显式传 \`exposure="unseen"\`（已展示/提示或无法确认只记 \`echo\`/\`hint\`/\`touched\`）；\`seed\` 通道硬锁只允许 \`self+stated\` 或 \`note\`。
+- **场景与能力目标的划分**：\`facet\` 写可跨题目复用的概念或能力名称，保留必要专业术语。换掉题目人物、物品、参数后，名称仍应成立。\`scenario\` 写决定解法的情境，\`example\` 写具体题面、输入和实验实例，\`basis\` 写实际证据。换数、改述或复核原缺口沿用原场景。例如“五格水果盘，父母放入不同水果”放入 \`example\`，\`facet\` 命名为“多类产品生产者消费者的信号量同步与互斥”。
+
+| 领域 | 沿用原 scenario | 同一 facet 下的新 scenario | 新 facet |
+| --- | --- | --- | --- |
+| 模拟电子技术 | 固定偏置电路只换电阻值，工作区和求解步骤不变 | 改供电后必须修正工作区假设并重新列式，或改为分压式偏置后必须重新建立求解关系 | 从求静态工作点改为独立判断小信号模型的适用条件 |
+| 计算机网络 | 按给定 IPv4 前缀求子网范围，只换地址或前缀长度且解法不变 | 同为求可用地址范围，题设改为允许两个端点均可用的 /31 点对点链路，必须改变保留地址判断 | 从求给定子网范围改为根据多组主机需求规划变长子网 |
+| 线性代数 | 同类矩阵只换元素，仍按相同步骤求特征值 | 同为求特征值，从利用三角结构直接判断改为需要建立并求解特征方程 | 从求特征值改为求特征向量或判断矩阵能否对角化 |
+
+- 复核既有缺口时，使用原 \`facet\` 和原 \`scenario\`，换一道未揭晓关键推理的新题。
+- **写入自检与重审闭环**：日常新增 \`note\` 必填 \`note_kind\`（\`preference\` 记长期偏好，\`background\` 记阶段目标、学习环境或生活背景，正文入 \`basis\`）。收到 \`choose\`、\`reclassify\` 或可修正参数错误时本次未提交，修正后同轮完整重提原批次并保留其余事件与原事件键；收到 \`reclassify\` 先检查是否应改 \`facet\`，确需保留为 \`note\` 时在顶层 \`review\` 回传凭证并用 \`keep\` 按事件键标明类别，仅在内容重复或需更新时分两项“先 \`withdraw\` 旧键、再用新键新增”（无须为腾位撤回无关记录）。
+- 新用户冷启动支持三条并列路径（非强制）：① 直接开始聊；② 复制 \`cognitive-bridge://seed-prompt\`（或 \`/seed-prompt\`）到常用 AI 生成脱敏草案，经用户审阅修改后走 \`cognitive_record\` 的 \`seed\` 分支入库（仅允许 \`self+stated\` 和 \`note\`；空库首次导入豁免笔记重审，非空库追加笔记按正常规则重审）；③ 用 1～2 句自述背景与偏好。空库在非硬暂停轮次自动附轻量提示，\`quiz/practice\` 轮次不打断出题。`;

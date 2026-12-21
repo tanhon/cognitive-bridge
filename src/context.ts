@@ -1,0 +1,1090 @@
+import {
+	BRIEF_NOTE_LIMITS,
+	field,
+	folded,
+	integer,
+	summarize,
+	type EvidenceLevel,
+	type EventRow,
+	type SqlLike,
+	type TargetRow,
+	type TargetSummary,
+} from "./core.ts";
+import { normalizeTask } from "./guide.ts";
+import {
+	BRIEF_FACET_GAPS,
+	BRIEF_FACETS,
+	BRIEF_GLOSS,
+	BRIEF_MATCHES,
+	BRIEF_PROJECT_GAPS,
+	showRoute,
+} from "./operations.ts";
+
+const ANCHOR_POOL_OVERVIEW_LIMIT = 8;
+const ANCHOR_POOL_FOCUSED_LIMIT = 4;
+const ANCHOR_POOL_CHAR_BUDGET = 1200;
+const ANCHOR_POOL_FOCUSED_BUDGET = 800;
+const ANCHOR_PRINCIPLE_MAX_CHARS = 120;
+const TOPIC_MATCH_LIMIT = 3;
+const GENERIC_TOKENS = new Set([
+	"机制",
+	"系统",
+	"流程",
+	"原理",
+	"概念",
+	"问题",
+	"方法",
+	"方式",
+	"东西",
+	"内容",
+	"情况",
+	"时候",
+	"怎么",
+	"什么",
+	"如何",
+	"为什么",
+	"为何",
+	"是否",
+	"可以",
+	"能够",
+	"需要",
+	"应该",
+	"比较",
+	"选择",
+	"分析",
+	"判断",
+	"理解",
+	"设计",
+	"实现",
+	"解释",
+	"介绍",
+	"一下",
+	"一个",
+	"这个",
+	"那个",
+	"这些",
+	"system",
+	"method",
+	"concept",
+	"problem",
+	"design",
+	"how",
+	"what",
+	"why",
+	"the",
+	"and",
+	"for",
+	"with",
+]);
+
+function searchText(s: string): string {
+	return folded(s)
+		.replace(/\b([a-z][a-z0-9]*)_\{([a-z0-9]+)\}/g, "$1_$2")
+		.replace(/\bo\s*\(\s*(?:n\s*log\s*n|n\s*\^\s*\d+)\s*\)/g, (m) => m.replace(/\s/g, ""))
+		.replace(/([a-z+]) (?=[\u4e00-\u9fff])/g, "$1");
+}
+
+function queryText(s: string): string {
+	const q = searchText(s);
+	const m = /^([\u4e00-\u9fff]{2,4})\s*(?:怎么算|怎么求|怎么理解|如何计算|是什么)\??$/.exec(q);
+	return m && !GENERIC_TOKENS.has(m[1]) ? m[1] : q;
+}
+
+const isAsciiWordChar = (c = "") => /[a-z0-9_]/.test(c);
+
+function hasToken(s: string, t: string): boolean {
+	if (!t) return false;
+	for (let i = s.indexOf(t); i >= 0; i = s.indexOf(t, i + 1)) {
+		if (isAsciiWordChar(t[0]) && isAsciiWordChar(s[i - 1])) continue;
+		if (isAsciiWordChar(t.at(-1)) && isAsciiWordChar(s[i + t.length])) continue;
+		if (s[i - 1] === "/" && /^\d{1,3}$/.test(t)) continue;
+		return true;
+	}
+	return false;
+}
+
+function evidenceRank(level: EvidenceLevel): number {
+	switch (level) {
+		case "bridge":
+			return 6;
+		case "solo_once":
+			return 5;
+		case "used":
+			return 4;
+		case "stated":
+			return 3;
+		case "assisted":
+			return 2;
+		case "touched":
+			return 1;
+		default:
+			return 0;
+	}
+}
+
+export function extractTokens(text: string): string[] {
+	const norm = searchText(text);
+	if (/^[a-z][a-z0-9_+-]+[\u4e00-\u9fff]$/.test(norm)) {
+		return [norm];
+	}
+	const tokens = new Set<string>();
+	const pattern = /o\((?:nlogn|n\^\d+)\)|\/\d{1,3}(?![a-z0-9_])|[a-z0-9][a-z0-9_+-]+/g;
+	for (const m of norm.matchAll(pattern)) {
+		if (!GENERIC_TOKENS.has(m[0])) tokens.add(m[0]);
+	}
+	for (const m of norm.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+		const run = m[0];
+		if (run.length <= 4 && !GENERIC_TOKENS.has(run)) tokens.add(run);
+		for (let i = 0; i < run.length - 1; i++) {
+			const bg = run.slice(i, i + 2);
+			if (!GENERIC_TOKENS.has(bg)) tokens.add(bg);
+		}
+	}
+	return [...tokens];
+}
+
+function catalog(
+	targets: Map<number, TargetRow>,
+	histories: Map<number, EventRow[]>,
+	states: Map<number, TargetSummary>,
+	data: Record<string, unknown>,
+) {
+	const after = integer(data.after ?? 0);
+	const offset = integer(data.familiar_after ?? 0);
+	const domain = folded(field(data, "anchor_domain", true));
+	const anchors: Array<Record<string, unknown>> = [];
+	const familiar: Array<{ sort: [number, number, number]; row: Record<string, unknown> }> = [];
+
+	for (const [item, target] of targets) {
+		if (target.kind !== "facet" || (domain && target.domain !== domain)) continue;
+		const state = states.get(item)!;
+		if (state.bridge) {
+			if (item > after) {
+				anchors.push({
+					...target,
+					solo: state.solo,
+					hands_on: state.hands_on,
+					last_solo: state.last_solo,
+					evidence_level: state.evidence_level,
+					use_as: state.use_as,
+					principle: state.principle,
+					support_event: state.support_event,
+				});
+			}
+			continue;
+		}
+		if (
+			state.evidence_level === "solo_once" ||
+			state.evidence_level === "used" ||
+			state.evidence_level === "stated"
+		) {
+			const evts = histories.get(item) ?? [];
+			const sup = state.support_event;
+			const seq = sup ? (evts.find((e) => e.event === sup.event)?.seq ?? 0) : 0;
+			const hasGap = state.open_gaps.length > 0 ? 1 : 0;
+			const via = state.evidence_level === "solo_once" ? "solo" : state.evidence_level;
+			familiar.push({
+				sort: [hasGap, -evidenceRank(state.evidence_level), -seq],
+				row: {
+					...target,
+					via,
+					event: sup?.event ?? null,
+					basis: sup?.basis ?? "",
+					evidence_level: state.evidence_level,
+					use_as: state.use_as,
+					open_gaps: state.open_gaps,
+					principle: state.principle,
+					support_event: sup,
+				},
+			});
+		}
+	}
+	familiar.sort((a, b) => a.sort[0] - b.sort[0] || a.sort[1] - b.sort[1] || a.sort[2] - b.sort[2]);
+	return {
+		anchors: anchors.slice(0, 32),
+		next_after: anchors.length > 32 ? (anchors[31].id as number) : null,
+		familiar: familiar.slice(offset, offset + 8).map((x) => x.row),
+		next_familiar_after: familiar.length > offset + 8 ? offset + 8 : null,
+	};
+}
+
+interface TopicScore {
+	score: number;
+	source: string;
+}
+
+function scoreTopicTarget(
+	topicNorm: string,
+	qTokens: string[],
+	target: TargetRow,
+	state: TargetSummary,
+	evts: EventRow[],
+	mode: "topic" | "anchor" = "topic",
+): TopicScore | null {
+	const labelNorm = searchText(target.label);
+	const principleNorm = searchText(state.principle ?? "");
+
+	if (
+		topicNorm &&
+		(labelNorm === topicNorm ||
+			(topicNorm.length >= 2 && hasToken(labelNorm, topicNorm)) ||
+			(labelNorm.length >= 2 && hasToken(topicNorm, labelNorm)))
+	) {
+		return { score: 12, source: "label" };
+	}
+	if (qTokens.length === 0) return null;
+
+	const scenarioBlob = searchText(evts.map((e) => e.scenario).join(" "));
+	const basisBlob = searchText(evts.map((e) => `${e.basis} ${e.example ?? ""}`).join(" "));
+	let score = 0;
+	let labelHits = 0;
+	let principleHits = 0;
+	let scenarioHits = 0;
+	let basisHits = 0;
+	let distinctiveHit = false;
+
+	for (const tok of qTokens) {
+		const isLatinOrLong = /[a-z0-9]/.test(tok) || tok.length >= 3;
+		if (mode === "anchor") {
+			if (principleNorm && hasToken(principleNorm, tok)) {
+				principleHits += 1;
+				score += isLatinOrLong ? 5 : 4;
+				if (isLatinOrLong) distinctiveHit = true;
+			} else if (hasToken(scenarioBlob, tok)) {
+				scenarioHits += 1;
+				score += 3;
+			} else if (hasToken(labelNorm, tok)) {
+				labelHits += 1;
+				score += isLatinOrLong ? 4 : 3;
+				if (isLatinOrLong) distinctiveHit = true;
+			} else if (hasToken(basisBlob, tok)) {
+				basisHits += 1;
+				score += 1;
+			}
+		} else {
+			if (hasToken(labelNorm, tok)) {
+				labelHits += 1;
+				score += isLatinOrLong ? 4 : 3;
+				if (isLatinOrLong) distinctiveHit = true;
+			} else if (principleNorm && hasToken(principleNorm, tok)) {
+				principleHits += 1;
+				score += isLatinOrLong ? 4 : 3;
+				if (isLatinOrLong) distinctiveHit = true;
+			} else if (hasToken(scenarioBlob, tok)) {
+				scenarioHits += 1;
+				score += 2;
+			} else if (hasToken(basisBlob, tok)) {
+				basisHits += 1;
+				score += 1;
+			}
+		}
+	}
+
+	const totalHits = labelHits + principleHits + scenarioHits + basisHits;
+	const passesBar =
+		distinctiveHit ||
+		labelHits >= 2 ||
+		principleHits >= 2 ||
+		(labelHits + principleHits >= 1 && totalHits >= 2) ||
+		totalHits >= 3;
+	if (!passesBar) return null;
+
+	const source =
+		mode === "anchor"
+			? principleHits > 0
+				? "principle"
+				: scenarioHits > 0
+					? "scenario"
+					: labelHits > 0
+						? "label"
+						: "evidence"
+			: labelHits >= principleHits && labelHits > 0
+				? "label"
+				: principleHits > 0
+					? "principle"
+					: "evidence";
+	return { score, source };
+}
+
+// 证据等级描述过去的表现，不证明本轮条件相同。只暴露可用的原理。
+function teachingPrinciple(state: TargetSummary): string | null {
+	if (state.open_gaps.length) return null;
+	const { evidence_level: level, use_as: use } = state;
+	const verified =
+		(level === "bridge" && state.bridge && use === "analogy") ||
+		(level === "solo_once" && use === "scenario_example") ||
+		(level === "used" && use === "conditional_reuse");
+	return verified ? state.principle : null;
+}
+
+// 先按完整记录检索，再裁剪。明确回忆走独立的 matches / detail，不放开其他命中。
+function topicEvidence(sql: SqlLike, id: number, state: TargetSummary, brief: boolean) {
+	return {
+		principle: brief ? teachingPrinciple(state) : state.principle,
+		support_event: brief ? null : state.support_event,
+		latest_example: brief ? null : latestExample(sql, id),
+	};
+}
+
+function topicMatches(
+	sql: SqlLike,
+	targets: Map<number, TargetRow>,
+	histories: Map<number, EventRow[]>,
+	states: Map<number, TargetSummary>,
+	topic: string,
+	brief: boolean,
+): Array<Record<string, unknown>> {
+	const topicNorm = searchText(topic);
+	const qTokens = extractTokens(topic);
+	const scored: Array<{
+		score: number;
+		evRank: number;
+		seq: number;
+		target: TargetRow;
+		source: string;
+	}> = [];
+
+	for (const [id, t] of targets) {
+		const state = states.get(id)!;
+		const evts = histories.get(id) ?? [];
+		if (evts.length === 0) continue;
+		const hit = scoreTopicTarget(topicNorm, qTokens, t, state, evts, "topic");
+		if (!hit) continue;
+		const lastSeq = evts.length ? (evts[evts.length - 1].seq ?? 0) : 0;
+		scored.push({
+			score: hit.score,
+			evRank: evidenceRank(state.evidence_level),
+			seq: lastSeq,
+			target: t,
+			source: hit.source,
+		});
+	}
+
+	scored.sort(
+		(a, b) =>
+			b.score - a.score || b.evRank - a.evRank || b.seq - a.seq || a.target.id - b.target.id,
+	);
+	return scored.slice(0, TOPIC_MATCH_LIMIT).map(({ target, source }) => {
+		const state = states.get(target.id)!;
+		return {
+			id: target.id,
+			domain: target.domain,
+			kind: target.kind,
+			label: target.label,
+			frame: target.frame,
+			bridge: state.bridge,
+			evidence_level: state.evidence_level,
+			use_as: state.use_as,
+			open_gaps: state.open_gaps,
+			...topicEvidence(sql, target.id, state, brief),
+			match_source: source,
+		};
+	});
+}
+
+interface AnchorPoolOptions {
+	domain: string;
+	topic: string;
+	project: string | null;
+	brief: boolean;
+	routeSteps?: Set<number>;
+}
+
+function buildAnchorEntry(target: TargetRow, state: TargetSummary): Record<string, unknown> {
+	let principle = state.principle;
+	if (principle && principle.length > ANCHOR_PRINCIPLE_MAX_CHARS) {
+		principle = `${principle.slice(0, ANCHOR_PRINCIPLE_MAX_CHARS - 1)}…`;
+	}
+	return {
+		id: target.id,
+		domain: target.domain,
+		label: target.label,
+		principle,
+		evidence_level: state.evidence_level,
+		use_as: state.use_as,
+	};
+}
+
+function buildAnchorPool(
+	targets: Map<number, TargetRow>,
+	histories: Map<number, EventRow[]>,
+	states: Map<number, TargetSummary>,
+	excludeIds: Set<number>,
+	opts: AnchorPoolOptions,
+): Array<Record<string, unknown>> {
+	const { domain, topic, project, brief, routeSteps } = opts;
+	const focused = Boolean(topic) || project !== null;
+	const maxItems = focused && brief ? ANCHOR_POOL_FOCUSED_LIMIT : ANCHOR_POOL_OVERVIEW_LIMIT;
+	const maxChars = focused && brief ? ANCHOR_POOL_FOCUSED_BUDGET : ANCHOR_POOL_CHAR_BUDGET;
+
+	const projectTokenSet = new Set<string>();
+	if (project !== null) {
+		for (const [id, t] of targets) {
+			const evts = histories.get(id) ?? [];
+			const inProj = evts.some((e) => e.project === project);
+			const inRoute = Boolean(routeSteps?.has(id));
+			if (!inProj && !inRoute) continue;
+			for (const tok of extractTokens(t.label)) projectTokenSet.add(tok);
+			const state = states.get(id);
+			if (state?.principle) {
+				for (const tok of extractTokens(state.principle)) projectTokenSet.add(tok);
+			}
+			for (const e of evts) {
+				if (e.project === project && e.scenario) {
+					for (const tok of extractTokens(e.scenario)) projectTokenSet.add(tok);
+				}
+			}
+		}
+		for (const tok of extractTokens(project)) projectTokenSet.delete(tok);
+	}
+
+	const topicNorm = topic ? searchText(topic) : "";
+	const topicTokens = topic ? extractTokens(topic) : [];
+	const projectTokens = [...projectTokenSet];
+
+	type AnchorCandidate = {
+		matchScore: number;
+		inProject: number;
+		rank: number;
+		hasPrinciple: number;
+		seq: number;
+		target: TargetRow;
+		state: TargetSummary;
+	};
+
+	const eligible: AnchorCandidate[] = [];
+	for (const [id, t] of targets) {
+		if (t.kind !== "facet" || excludeIds.has(id)) continue;
+		if (domain && t.domain === domain) continue;
+		const state = states.get(id)!;
+		if (state.open_gaps.length > 0) continue;
+		if (
+			state.evidence_level !== "bridge" &&
+			state.evidence_level !== "solo_once" &&
+			state.evidence_level !== "used"
+		)
+			continue;
+		const evts = histories.get(id) ?? [];
+		const seq = evts.length ? (evts[evts.length - 1].seq ?? 0) : 0;
+		const inProject =
+			project !== null &&
+			evts.some(
+				(e) =>
+					e.project === project && (e.mode === "solo" || (e.mode === "ai" && e.signal === "used")),
+			)
+				? 1
+				: 0;
+
+		let matchScore = 0;
+		if (topic) {
+			const hit = scoreTopicTarget(topicNorm, topicTokens, t, state, evts, "anchor");
+			if (!hit && inProject === 0) continue;
+			matchScore = hit?.score ?? 0;
+		} else if (project !== null) {
+			const hit =
+				projectTokens.length > 0
+					? scoreTopicTarget("", projectTokens, t, state, evts, "anchor")
+					: null;
+			if (!hit && inProject === 0) continue;
+			matchScore = hit?.score ?? 0;
+		}
+
+		eligible.push({
+			matchScore,
+			inProject,
+			rank: evidenceRank(state.evidence_level),
+			hasPrinciple: state.principle ? 1 : 0,
+			seq,
+			target: t,
+			state,
+		});
+	}
+
+	const pool: Array<Record<string, unknown>> = [];
+	let chars = 0;
+	const tryPush = (target: TargetRow, state: TargetSummary) => {
+		const entry = buildAnchorEntry(target, state);
+		const size = JSON.stringify(entry).length;
+		if (chars + size > maxChars) return false;
+		pool.push(entry);
+		chars += size;
+		return true;
+	};
+
+	if (focused) {
+		eligible.sort(
+			(a, b) =>
+				b.matchScore - a.matchScore ||
+				b.inProject - a.inProject ||
+				b.rank - a.rank ||
+				b.hasPrinciple - a.hasPrinciple ||
+				b.seq - a.seq ||
+				a.target.id - b.target.id,
+		);
+		for (const item of eligible) {
+			if (pool.length >= maxItems) break;
+			tryPush(item.target, item.state);
+		}
+		return pool;
+	}
+
+	const byDomain = new Map<string, AnchorCandidate[]>();
+	for (const item of eligible) {
+		const list = byDomain.get(item.target.domain) ?? [];
+		list.push(item);
+		byDomain.set(item.target.domain, list);
+	}
+	for (const list of byDomain.values()) {
+		list.sort(
+			(a, b) =>
+				b.rank - a.rank ||
+				b.hasPrinciple - a.hasPrinciple ||
+				b.seq - a.seq ||
+				a.target.id - b.target.id,
+		);
+	}
+	const domains = [...byDomain.keys()].sort((a, b) => {
+		const la = byDomain.get(a)![0],
+			lb = byDomain.get(b)![0];
+		return (
+			lb.rank - la.rank ||
+			lb.hasPrinciple - la.hasPrinciple ||
+			lb.seq - la.seq ||
+			a.localeCompare(b)
+		);
+	});
+	let round = 0;
+	while (pool.length < maxItems) {
+		let added = false;
+		for (const d of domains) {
+			const list = byDomain.get(d)!;
+			if (round >= list.length) continue;
+			added = true;
+			const { target, state } = list[round];
+			tryPush(target, state);
+			if (pool.length >= maxItems) return pool;
+		}
+		if (!added) break;
+		round += 1;
+	}
+	return pool;
+}
+
+function projectView(
+	project: string,
+	targets: Map<number, TargetRow>,
+	histories: Map<number, EventRow[]>,
+	states: Map<number, TargetSummary>,
+	brief: boolean,
+) {
+	const known = new Set<string>();
+	const chain = new Set<string>();
+	let gaps: TargetSummary["open_gaps"] = [];
+	let handsOn = 0;
+
+	for (const [item, state] of states) {
+		gaps.push(...state.open_gaps.filter((g) => g.project === project));
+		for (const r of histories.get(item) ?? []) {
+			if (r.mode === "solo" && r.project) {
+				known.add(r.project);
+				if (r.project === project) {
+					if (r.work) handsOn += 1;
+					if (targets.get(item)?.frame === "chain") chain.add(r.scenario);
+				}
+			}
+		}
+	}
+	const guidance = gaps.some((r) => Boolean(r.work))
+		? "shrink"
+		: handsOn === 0
+			? "slice"
+			: chain.size >= 2 && gaps.length === 0
+				? "boundary"
+				: "chain";
+	const totalGaps = gaps.length;
+	if (brief) {
+		const seqByEvent = new Map<string, number>();
+		for (const evts of histories.values()) {
+			for (const r of evts) seqByEvent.set(r.event, r.seq ?? 0);
+		}
+		gaps.sort(
+			(a, b) =>
+				(seqByEvent.get(b.event) ?? 0) - (seqByEvent.get(a.event) ?? 0) ||
+				(a.target ?? 0) - (b.target ?? 0) ||
+				a.event.localeCompare(b.event),
+		);
+		gaps = gaps.slice(0, BRIEF_PROJECT_GAPS);
+	}
+	const view = {
+		known_projects: [...known].sort(),
+		guidance,
+		project_scope: { project, hands_on: handsOn, chain_scenarios: [...chain].sort(), gaps },
+	};
+	return { view, summary: { shown: gaps.length, total: totalGaps } };
+}
+
+function latestExample(sql: SqlLike, item: number): { event: string; example: string } | null {
+	const row = sql
+		.exec(
+			"SELECT event,example FROM events WHERE target=? AND withdrawn=0 AND trim(example)<>'' ORDER BY rowid DESC LIMIT 1",
+			item,
+		)
+		.toArray()[0];
+	return row ? { event: String(row.event), example: String(row.example) } : null;
+}
+
+function targetDetailState(sql: SqlLike, item: number): Record<string, unknown> {
+	const row = sql.exec("SELECT * FROM targets WHERE id=?", item).toArray()[0] as unknown as
+		| TargetRow
+		| undefined;
+	if (!row) throw new Error("unknown detail target");
+	const evts = sql
+		.exec("SELECT rowid AS seq,* FROM events WHERE target=? AND withdrawn=0 ORDER BY rowid", item)
+		.toArray() as unknown as EventRow[];
+	if (row.kind === "term") {
+		let sw: EventRow | undefined;
+		for (let i = evts.length - 1; i >= 0; i--) {
+			if (evts[i].mode === "gloss_on" || evts[i].mode === "gloss_off") {
+				sw = evts[i];
+				break;
+			}
+		}
+		return { ...row, gloss: Boolean(sw && sw.mode === "gloss_on") };
+	}
+	return { ...row, ...summarize(evts) };
+}
+
+function briefFacets(
+	localFacets: TargetRow[],
+	histories: Map<number, EventRow[]>,
+	states: Map<number, TargetSummary>,
+	routeInfo: Record<string, unknown> | null,
+	project: string | null,
+) {
+	const routeCurrent = routeInfo ? Number(routeInfo.current) : null;
+	const routeSteps = new Set<number>(
+		routeInfo ? (routeInfo.steps as Array<{ id: number }>).map((s) => s.id) : [],
+	);
+	const keyOf = (t: TargetRow): [number, number, number] => {
+		const state = states.get(t.id)!;
+		const evts = histories.get(t.id) ?? [];
+		const lastSeq = evts.length ? (evts[evts.length - 1].seq ?? 0) : 0;
+		const hasGap = state.open_gaps.length > 0;
+		const inRoute = routeSteps.has(t.id);
+		const inProjGap = Boolean(project && state.open_gaps.some((g) => g.project === project));
+		const inProjAny = Boolean(project && evts.some((r) => r.project === project));
+		const tier =
+			t.id === routeCurrent
+				? 0
+				: inProjGap || (inRoute && hasGap)
+					? 1
+					: inRoute || inProjAny
+						? 2
+						: hasGap
+							? 3
+							: 4;
+		return [tier, -lastSeq, t.id];
+	};
+	const activeFacets = localFacets.filter((t) => (histories.get(t.id)?.length ?? 0) > 0);
+	const ordered = [...activeFacets].sort((a, b) => {
+		const ka = keyOf(a),
+			kb = keyOf(b);
+		return ka[0] - kb[0] || ka[1] - kb[1] || ka[2] - kb[2];
+	});
+	const shown = ordered.slice(0, BRIEF_FACETS).map((t) => {
+		const state = states.get(t.id)!;
+		const openKeys = new Set(state.open_gaps.map((g) => g.event));
+		const evts = histories.get(t.id) ?? [];
+		const recentGaps: string[] = [];
+		for (let i = evts.length - 1; i >= 0 && recentGaps.length < BRIEF_FACET_GAPS; i--) {
+			if (openKeys.has(evts[i].event) && !recentGaps.includes(evts[i].scenario))
+				recentGaps.push(evts[i].scenario);
+		}
+		return {
+			id: t.id,
+			label: t.label,
+			frame: t.frame,
+			bridge: state.bridge,
+			solo: state.solo,
+			hands_on: state.hands_on,
+			last_solo: state.last_solo,
+			evidence_level: state.evidence_level,
+			use_as: state.use_as,
+			principle: teachingPrinciple(state),
+			gaps: recentGaps,
+			gap_count: state.open_gaps.length,
+		};
+	});
+	const omittedGaps = ordered
+		.slice(BRIEF_FACETS)
+		.filter((t) => (states.get(t.id)?.open_gaps.length ?? 0) > 0).length;
+	return {
+		shown,
+		summary: { shown: shown.length, total: ordered.length, omitted_gap_targets: omittedGaps },
+	};
+}
+
+function briefMatches(
+	sql: SqlLike,
+	targets: Map<number, TargetRow>,
+	histories: Map<number, EventRow[]>,
+	clue: string,
+) {
+	const scored: Array<{ key: [number, number, number]; target: TargetRow; hit: EventRow | null }> =
+		[];
+	for (const [i, t] of targets) {
+		const evts = histories.get(i) ?? [];
+		if (evts.length === 0) continue;
+		const labelFolded = folded(t.label);
+		const hits = evts.filter((r) =>
+			[r.scenario, r.basis, r.example ?? "", r.principle ?? ""].some((v) =>
+				folded(v).includes(clue),
+			),
+		);
+		const rank =
+			labelFolded === clue ? 0 : labelFolded.includes(clue) ? 1 : hits.length > 0 ? 2 : -1;
+		if (rank < 0) continue;
+		const matchSeq = hits.length
+			? (hits[hits.length - 1].seq ?? 0)
+			: evts.length
+				? (evts[evts.length - 1].seq ?? 0)
+				: 0;
+		scored.push({
+			key: [rank, -matchSeq, i],
+			target: t,
+			hit: hits.length ? hits[hits.length - 1] : null,
+		});
+	}
+	scored.sort((a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1] || a.key[2] - b.key[2]);
+	const shown = scored.slice(0, BRIEF_MATCHES).map(({ target, hit }) => {
+		const latest = latestExample(sql, target.id);
+		let matched: Record<string, unknown> | null = null;
+		if (hit) {
+			matched =
+				latest && hit.event === latest.event
+					? { event: hit.event, mode: hit.mode, scenario: hit.scenario, basis: hit.basis }
+					: {
+							event: hit.event,
+							mode: hit.mode,
+							scenario: hit.scenario,
+							basis: hit.basis,
+							example: hit.example,
+						};
+		}
+		return { ...target, latest_example: latest, matched_event: matched };
+	});
+	return { shown, summary: { shown: shown.length, total: scored.length } };
+}
+
+export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<string, unknown> {
+	// 直接按主题调用也采用简版。无主题的旧调用保留原先的完整视图。
+	const view =
+		data.view ?? (typeof data.topic === "string" && data.topic.trim() ? "brief" : "full");
+	if (view !== "full" && view !== "brief") throw new Error("view must be full or brief");
+	const brief = view === "brief";
+	const task = normalizeTask(data.task);
+	const topic = queryText(field(data, "topic", true));
+	let domain = folded(field(data, "domain", true));
+	const project = "project" in data ? folded(field(data, "project")) : null;
+	let routeInfo: Record<string, unknown> | null = null;
+	if ("route" in data) {
+		routeInfo = showRoute(sql, field(data, "route"));
+		if (domain && routeInfo.domain !== domain) throw new Error("route outside domain");
+		if (!domain) domain = String(routeInfo.domain);
+	}
+	const needCrossInitially =
+		Boolean(data.catalog) ||
+		"find" in data ||
+		"project" in data ||
+		"terms" in data ||
+		Boolean(topic) ||
+		!domain;
+	let loadedAll = needCrossInitially;
+	const loadScope = (all: boolean) => {
+		const tRows = (all
+			? sql.exec("SELECT * FROM targets ORDER BY id")
+			: sql.exec("SELECT * FROM targets WHERE domain=? ORDER BY id", domain)
+		).toArray() as unknown as TargetRow[];
+		const targets = new Map(tRows.map((r) => [r.id, r]));
+		const histories = new Map<number, EventRow[]>();
+		const eRows = (all
+			? sql.exec(
+					"SELECT rowid AS seq,* FROM events WHERE withdrawn=0 AND target IS NOT NULL ORDER BY rowid",
+				)
+			: sql.exec(
+					"SELECT rowid AS seq,* FROM events WHERE withdrawn=0 AND target IS NOT NULL AND domain=? ORDER BY rowid",
+					domain,
+				)
+		).toArray() as unknown as EventRow[];
+		for (const r of eRows) {
+			if (r.target === null) continue;
+			const list = histories.get(r.target) ?? [];
+			list.push(r);
+			histories.set(r.target, list);
+		}
+		const states = new Map<number, TargetSummary>();
+		for (const id of targets.keys()) states.set(id, summarize(histories.get(id) ?? []));
+		return { tRows, targets, histories, states };
+	};
+	let { tRows, targets, histories, states } = loadScope(needCrossInitially);
+	let localFacets = tRows.filter((t) => t.domain === domain && t.kind === "facet");
+	if (!loadedAll && localFacets.length < 3) {
+		({ tRows, targets, histories, states } = loadScope(true));
+		loadedAll = true;
+		localFacets = tRows.filter((t) => t.domain === domain && t.kind === "facet");
+	}
+	const gloss: Array<[number, TargetRow]> = [];
+	for (const [id, t] of targets) {
+		if (t.kind !== "term") continue;
+		const evts = histories.get(id) ?? [];
+		for (let i = evts.length - 1; i >= 0; i--) {
+			if (evts[i].mode === "gloss_on" || evts[i].mode === "gloss_off") {
+				if (evts[i].mode === "gloss_on") gloss.push([evts[i].seq ?? 0, t]);
+				break;
+			}
+		}
+	}
+	const hasSpecificDomain = Boolean(domain && domain !== "_global");
+	const preferences = hasSpecificDomain
+		? [
+				...sql
+					.exec(
+						`SELECT event,domain,basis,note_kind FROM events WHERE mode='note' AND withdrawn=0 AND note_kind='preference' AND domain=? ORDER BY rowid DESC${brief ? ` LIMIT ${BRIEF_NOTE_LIMITS.domain.preference}` : ""}`,
+						domain,
+					)
+					.toArray(),
+				...sql
+					.exec(
+						`SELECT event,domain,basis,note_kind FROM events WHERE mode='note' AND withdrawn=0 AND note_kind='preference' AND domain='_global' ORDER BY rowid DESC${brief ? ` LIMIT ${BRIEF_NOTE_LIMITS.globalWithDomain.preference}` : ""}`,
+					)
+					.toArray(),
+			]
+		: sql
+				.exec(
+					`SELECT event,domain,basis,note_kind FROM events WHERE mode='note' AND withdrawn=0 AND note_kind='preference' AND domain='_global' ORDER BY rowid DESC${brief ? ` LIMIT ${BRIEF_NOTE_LIMITS.globalOnly.preference}` : ""}`,
+				)
+				.toArray();
+	const notes = hasSpecificDomain
+		? [
+				...sql
+					.exec(
+						`SELECT event,domain,basis,note_kind FROM events WHERE mode='note' AND withdrawn=0 AND (note_kind IS NULL OR note_kind='background') AND domain=? ORDER BY rowid DESC${brief ? ` LIMIT ${BRIEF_NOTE_LIMITS.domain.background}` : ""}`,
+						domain,
+					)
+					.toArray(),
+				...sql
+					.exec(
+						`SELECT event,domain,basis,note_kind FROM events WHERE mode='note' AND withdrawn=0 AND (note_kind IS NULL OR note_kind='background') AND domain='_global' ORDER BY rowid DESC${brief ? ` LIMIT ${BRIEF_NOTE_LIMITS.globalWithDomain.background}` : ""}`,
+					)
+					.toArray(),
+			]
+		: sql
+				.exec(
+					`SELECT event,domain,basis,note_kind FROM events WHERE mode='note' AND withdrawn=0 AND (note_kind IS NULL OR note_kind='background') AND domain='_global' ORDER BY rowid DESC${brief ? ` LIMIT ${BRIEF_NOTE_LIMITS.globalOnly.background}` : ""}`,
+				)
+				.toArray();
+	const knownDomains = sql
+		.exec(
+			`SELECT DISTINCT t.domain AS domain FROM targets t
+		 WHERE t.domain<>'_global' AND EXISTS(SELECT 1 FROM events e WHERE e.target=t.id AND e.withdrawn=0)
+		 UNION SELECT DISTINCT domain FROM events WHERE mode='note' AND withdrawn=0 AND domain<>'_global'
+		 ORDER BY domain`,
+		)
+		.toArray()
+		.map((r) => String(r.domain));
+	const routes = sql
+		.exec("SELECT name FROM routes WHERE domain=? ORDER BY name", domain)
+		.toArray()
+		.map((r) => String(r.name));
+	const hasDataRow = sql
+		.exec(
+			"SELECT (EXISTS(SELECT 1 FROM events WHERE withdrawn=0 LIMIT 1) OR EXISTS(SELECT 1 FROM routes LIMIT 1)) AS has_data",
+		)
+		.toArray()[0];
+	const vaultEmpty = Number(hasDataRow?.has_data ?? 0) === 0;
+
+	const domainGloss = gloss.filter(([, t]) => t.domain === domain);
+	const summary: Record<string, unknown> = {};
+	let shownFacets: Array<Record<string, unknown>>;
+	let shownGloss: TargetRow[];
+	if (brief) {
+		const bf = briefFacets(localFacets, histories, states, routeInfo, project);
+		shownFacets = bf.shown;
+		summary.facets = bf.summary;
+		const rankedGloss = [...domainGloss]
+			.sort((a, b) => b[0] - a[0] || a[1].id - b[1].id)
+			.map(([, t]) => t);
+		shownGloss = rankedGloss.slice(0, BRIEF_GLOSS);
+		summary.gloss = { shown: shownGloss.length, total: rankedGloss.length };
+	} else {
+		shownFacets = localFacets.map((t) => ({ ...t, ...states.get(t.id)! }));
+		shownGloss = domainGloss.map(([, t]) => t);
+	}
+
+	const result: Record<string, unknown> = {
+		domain,
+		task,
+		known_domains: knownDomains,
+		facets: shownFacets,
+		gloss: shownGloss,
+		preferences,
+		notes,
+		routes,
+	};
+	if (vaultEmpty) {
+		result.cold_start = {
+			empty: true,
+			required: false,
+			seed_prompt_resource: "cognitive-bridge://seed-prompt",
+			seed_prompt_path: "/seed-prompt",
+		};
+	}
+	const matchedIds = new Set<number>();
+	if (topic) {
+		const tm = topicMatches(sql, targets, histories, states, topic, brief);
+		result.topic_matches = tm;
+		for (const m of tm) matchedIds.add(Number(m.id));
+	}
+	if (routeInfo) result.route = routeInfo;
+	if ("terms" in data) {
+		if (!Array.isArray(data.terms) || !data.terms.every((s) => typeof s === "string")) {
+			throw new Error("terms needs a list of names");
+		}
+		const wanted = new Set(data.terms.map((s) => folded(s)));
+		result.planned_gloss = gloss.filter(([, t]) => wanted.has(folded(t.label))).map(([, t]) => t);
+	}
+	if (data.catalog) Object.assign(result, catalog(targets, histories, states, data));
+	if (project !== null) {
+		const pv = projectView(project, targets, histories, states, brief);
+		Object.assign(result, pv.view);
+		if (brief) summary.project_gaps = pv.summary;
+	}
+	const wantsPool = Boolean(topic) || project !== null || !domain || localFacets.length < 3;
+	if (loadedAll && wantsPool) {
+		result.anchor_pool = buildAnchorPool(targets, histories, states, matchedIds, {
+			domain,
+			topic,
+			project,
+			brief,
+			routeSteps: routeInfo
+				? new Set((routeInfo.steps as Array<{ id: number }>).map((s) => s.id))
+				: undefined,
+		});
+	}
+	if ("detail" in data) {
+		const item = integer(data.detail);
+		result.detail_state = targetDetailState(sql, item);
+		result.detail = sql
+			.exec("SELECT * FROM events WHERE target=? AND withdrawn=0 ORDER BY rowid DESC LIMIT 6", item)
+			.toArray();
+		result.latest_example = latestExample(sql, item);
+	}
+	if ("find" in data) {
+		const clue = folded(field(data, "find"));
+		const noteHits = (
+			sql
+				.exec(
+					"SELECT event,domain,basis,note_kind FROM events WHERE mode='note' AND withdrawn=0 ORDER BY rowid DESC",
+				)
+				.toArray() as Array<{
+				event: string;
+				domain: string;
+				basis: string;
+				note_kind: string | null;
+			}>
+		).filter((n) => [n.basis, n.domain, n.event].some((v) => folded(v).includes(clue)));
+		if (brief) {
+			const bm = briefMatches(sql, targets, histories, clue);
+			result.matches = bm.shown;
+			summary.matches = bm.summary;
+			result.note_matches = noteHits.slice(0, BRIEF_MATCHES);
+			summary.note_matches = {
+				shown: Math.min(noteHits.length, BRIEF_MATCHES),
+				total: noteHits.length,
+			};
+		} else {
+			const matches: Array<Record<string, unknown>> = [];
+			for (const [i, t] of targets) {
+				const evts = histories.get(i) ?? [];
+				if (evts.length === 0) continue;
+				if (
+					folded(t.label).includes(clue) ||
+					evts.some((r) =>
+						[r.scenario, r.basis, r.example ?? "", r.principle ?? ""].some((v) =>
+							folded(v).includes(clue),
+						),
+					)
+				) {
+					matches.push({ ...t, latest_example: latestExample(sql, i) });
+				}
+			}
+			result.matches = matches;
+			result.note_matches = noteHits;
+		}
+	}
+	if (brief) result.summary = summary;
+	return result;
+}
+
+export function exportSnapshot(sql: SqlLike): Record<string, unknown> {
+	return {
+		targets: sql.exec("SELECT * FROM targets ORDER BY id").toArray(),
+		events: sql.exec("SELECT * FROM events ORDER BY rowid").toArray(),
+		routes: sql.exec("SELECT * FROM routes ORDER BY name").toArray(),
+	};
+}
+
+export function importSnapshot(
+	sql: SqlLike,
+	snap: Record<string, unknown>,
+): Record<string, unknown> {
+	const targets = Array.isArray(snap.targets) ? snap.targets : [];
+	const events = Array.isArray(snap.events) ? snap.events : [];
+	const routes = Array.isArray(snap.routes) ? snap.routes : [];
+	let tCount = 0,
+		eCount = 0,
+		rCount = 0;
+	for (const t of targets as TargetRow[]) {
+		sql.exec(
+			"INSERT OR IGNORE INTO targets(id,domain,kind,label,frame) VALUES(?,?,?,?,?)",
+			t.id,
+			t.domain,
+			t.kind,
+			t.label,
+			t.frame ?? null,
+		);
+		tCount++;
+	}
+	for (const e of events as EventRow[]) {
+		sql.exec(
+			"INSERT OR IGNORE INTO events(event,domain,target,mode,scenario,signal,basis,example,principle,note_kind,project,work,at,withdrawn) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+			e.event,
+			e.domain,
+			e.target ?? null,
+			e.mode,
+			e.scenario ?? "",
+			e.signal ?? null,
+			e.basis,
+			e.example ?? null,
+			e.principle ?? null,
+			e.note_kind ?? null,
+			e.project ?? "",
+			e.work ?? null,
+			e.at,
+			e.withdrawn ?? 0,
+		);
+		eCount++;
+	}
+	for (const r of routes as Array<Record<string, unknown>>) {
+		sql.exec(
+			"INSERT OR IGNORE INTO routes(name,domain,goal,steps,current) VALUES(?,?,?,?,?)",
+			r.name,
+			r.domain,
+			r.goal ?? "",
+			typeof r.steps === "string" ? r.steps : JSON.stringify(r.steps),
+			r.current,
+		);
+		rCount++;
+	}
+	return { status: "imported", targets: tCount, events: eCount, routes: rCount };
+}

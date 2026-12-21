@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.cloudflare/
+.wrangler/
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example
+.secrets.json
+experiments/.cache_bge_m3.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+.DS_Store

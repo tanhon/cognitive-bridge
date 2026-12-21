@@ -1,0 +1,236 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import process from "node:process";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import {
+	FULL_GUIDE_MARKDOWN,
+	guideFor,
+	normalizeTask,
+	SEED_PROMPT_TEMPLATE,
+} from "../src/guide.ts";
+import { createCognitiveServer } from "../src/mcp-server.ts";
+import { openLocalVault } from "./sqlite.ts";
+
+const HELP_TEXT = `Cognitive Bridge 本地 CLI 与 stdio MCP
+
+用法:
+  cb <command> [options]
+
+命令:
+  context     读取个人认知上下文与本轮任务指南
+  record      写入或撤回认知证据 / 导入确认后的 seed
+  route       读取、创建或推进学习路线
+  status      查看本地数据库路径与记录统计
+  export      导出全量 JSON 备份（默认输出到 stdout，可用 --out <file>）
+  import      从 JSON 备份导入数据（通过 --file <file> 或 stdin）
+  seed-prompt 输出冷启动认知基线脱敏导出提示词
+  guide       输出完整使用指南 Markdown
+  mcp         启动本地 stdio MCP Server（零服务器，读写本机 SQLite）
+
+通用选项:
+  --db <path>      指定 SQLite 路径（默认 ~/.cognitive-bridge/knowledge.db 或环境变量 COGNITIVE_BRIDGE_DB）
+  --json <string>  直接传入 JSON 参数对象
+  --file <path>    从 JSON 文件读取参数对象
+  -h, --help       显示帮助
+
+context 快捷参数（可替代或覆盖 JSON 字段）:
+  --topic <text>   --task <explain|decision|checkpoint|quiz|practice>
+  --domain <name>  --project <name>  --view <brief|full>
+  --find <text>    --detail <id>     --route <name>
+  --catalog        --terms <a,b,c>   --no-guide
+`;
+
+interface ParsedArgs {
+	command: string;
+	flags: Record<string, string | boolean>;
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
+	const flags: Record<string, string | boolean> = {};
+	let command = "";
+	for (let i = 0; i < argv.length; i += 1) {
+		const arg = argv[i];
+		if (arg === "-h" || arg === "--help") {
+			flags.help = true;
+			continue;
+		}
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			if (eq !== -1) {
+				flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+				continue;
+			}
+			const key = arg.slice(2);
+			if (key === "catalog" || key === "no-guide") {
+				flags[key] = true;
+				continue;
+			}
+			const next = argv[i + 1];
+			if (next !== undefined && !next.startsWith("--")) {
+				flags[key] = next;
+				i += 1;
+			} else {
+				flags[key] = true;
+			}
+			continue;
+		}
+		if (!command) command = arg;
+	}
+	return { command, flags };
+}
+
+async function readStdinText(): Promise<string> {
+	if (process.stdin.isTTY) return "";
+	const chunks: Buffer[] = [];
+	for await (const chunk of process.stdin) {
+		chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk));
+	}
+	return Buffer.concat(chunks).toString("utf8").trim();
+}
+
+async function readJsonPayload(
+	flags: Record<string, string | boolean>,
+	allowEmpty: boolean,
+): Promise<Record<string, unknown>> {
+	let raw = "";
+	if (typeof flags.json === "string") {
+		raw = flags.json.trim();
+	} else if (typeof flags.file === "string") {
+		raw = readFileSync(flags.file, "utf8").trim();
+	} else {
+		raw = await readStdinText();
+	}
+	if (!raw) {
+		if (allowEmpty) return {};
+		throw new Error("缺少 JSON 输入：请使用 --json '{...}'、--file <path> 或通过 stdin 传入");
+	}
+	const parsed: unknown = JSON.parse(raw);
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new Error("输入必须是一个 JSON 对象");
+	}
+	return parsed as Record<string, unknown>;
+}
+
+function applyContextFlags(
+	payload: Record<string, unknown>,
+	flags: Record<string, string | boolean>,
+): Record<string, unknown> {
+	const out = { ...payload };
+	for (const key of ["topic", "task", "domain", "project", "view", "find", "route"] as const) {
+		if (typeof flags[key] === "string") out[key] = flags[key];
+	}
+	if (typeof flags.detail === "string") {
+		const id = Number(flags.detail);
+		if (!Number.isInteger(id) || id < 0) throw new Error("--detail 必须是非负整数");
+		out.detail = id;
+	}
+	if (flags.catalog === true) out.catalog = true;
+	if (typeof flags.terms === "string") {
+		out.terms = flags.terms
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean);
+	}
+	if (out.view === undefined) out.view = "brief";
+	return out;
+}
+
+async function runMcp(dbPath?: string): Promise<void> {
+	const vault = openLocalVault(dbPath);
+	const server = createCognitiveServer(() => vault.service);
+	const transport = new StdioServerTransport();
+	const shutdown = () => {
+		try {
+			vault.close();
+		} catch {
+			// Ignore close errors during shutdown
+		}
+	};
+	process.once("SIGINT", () => {
+		shutdown();
+		process.exit(0);
+	});
+	process.once("SIGTERM", () => {
+		shutdown();
+		process.exit(0);
+	});
+	process.stdin.once("end", shutdown);
+	await server.connect(transport);
+}
+
+async function main(): Promise<void> {
+	const { command, flags } = parseArgs(process.argv.slice(2));
+	if (!command || flags.help || command === "help") {
+		process.stdout.write(HELP_TEXT);
+		return;
+	}
+	if (command === "seed-prompt") {
+		process.stdout.write(`${SEED_PROMPT_TEMPLATE}\n`);
+		return;
+	}
+	if (command === "guide") {
+		process.stdout.write(`${FULL_GUIDE_MARKDOWN}\n`);
+		return;
+	}
+
+	const dbPath = typeof flags.db === "string" ? flags.db : undefined;
+	if (command === "mcp") {
+		await runMcp(dbPath);
+		return;
+	}
+
+	const vault = openLocalVault(dbPath);
+	try {
+		if (command === "status") {
+			process.stdout.write(`${JSON.stringify(vault.stats(), null, 2)}\n`);
+			return;
+		}
+		if (command === "context") {
+			const payload = applyContextFlags(await readJsonPayload(flags, true), flags);
+			const task = normalizeTask(payload.task);
+			const ctxObj = JSON.parse(vault.service.context(JSON.stringify(payload))) as Record<
+				string,
+				unknown
+			>;
+			const coldStart = Boolean((ctxObj.cold_start as Record<string, unknown> | undefined)?.empty);
+			if (flags["no-guide"] !== true) {
+				ctxObj._guide = guideFor(task, { coldStart });
+			}
+			process.stdout.write(`${JSON.stringify(ctxObj)}\n`);
+			return;
+		}
+		if (command === "record") {
+			const payload = await readJsonPayload(flags, false);
+			process.stdout.write(`${vault.service.record(JSON.stringify(payload))}\n`);
+			return;
+		}
+		if (command === "route") {
+			const payload = await readJsonPayload(flags, false);
+			process.stdout.write(`${vault.service.route(JSON.stringify(payload))}\n`);
+			return;
+		}
+		if (command === "export") {
+			const data = vault.service.exportData();
+			if (typeof flags.out === "string") {
+				writeFileSync(flags.out, `${data}\n`, "utf8");
+				process.stdout.write(`${JSON.stringify({ status: "exported", path: flags.out })}\n`);
+			} else {
+				process.stdout.write(`${data}\n`);
+			}
+			return;
+		}
+		if (command === "import") {
+			const payload = await readJsonPayload(flags, false);
+			process.stdout.write(`${vault.service.importData(JSON.stringify(payload))}\n`);
+			return;
+		}
+		throw new Error(`未知命令: ${command}（运行 --help 查看可用命令）`);
+	} finally {
+		vault.close();
+	}
+}
+
+main().catch((err) => {
+	const message = err instanceof Error ? err.message : String(err);
+	process.stderr.write(`${JSON.stringify({ error: message })}\n`);
+	process.exit(1);
+});
