@@ -1,31 +1,35 @@
-export type TaskMode = "explain" | "decision" | "checkpoint" | "quiz" | "practice";
+export const RELEASE_VERSION = "0.6.0";
+export const TASKS = ["explain", "decision", "checkpoint", "quiz", "practice", "review"] as const;
+export type TaskMode = (typeof TASKS)[number];
 
 export const MCP_INSTRUCTIONS = `Cognitive Bridge 个人认知档案与学习助手
 - 理解原理、拆解源码或题目、权衡方案、日常复盘与个人决策、找回旧知、表达偏好或困惑、展现独立判断或盲区时，先调 cognitive_context。日常用 brief，按需传 topic、domain、project、route、task（普通讲解用 topic，明确找旧例用 find，核对指定记录用 detail）。纯机械交付跳过。
+- 只问表现、是否过关或能否停练，用 task=review 和 ability，答完停。比较两次并继续练习才用 practice + compare=true。记录 attempt 时分清提示前后，成品已知作者写 author。
 - 关键机制、推导、模型或工程设计值得核对时用 checkpoint 收尾。仅用户主动要求或明确同意后进入 quiz/practice，跨域练习同样适用。
 - 追问细节时用一行标出 2～4 步链路位置，答后回到主线。
 - 有新证据时在回复前合成一批调用 cognitive_record。收到 choose、reclassify 或可修正的参数错误时，本次未提交，按提示修正后同轮完整重提，保留其他事件和原事件键。只读或要求不留档时跳过写入。空库经用户确认后再 seed。仅 saved/withdrawn/seeded 后附一行 📝 回执。`;
 
 export const CONTEXT_DESCRIPTION =
-	"查询个人认知证据、学习路线与本轮任务指南。默认 brief，按需传 topic、domain、project、route、task，讲解用 topic，查旧例用 find，核实指定编号用 detail。";
+	"查询个人认知证据、学习路线与本轮任务指南。可传 ability 聚焦一种动作、goal 指定本轮学习目标。默认 brief，按需传 topic、domain、project、route、task，讲解用 topic，查旧例用 find，核实指定编号用 detail。";
 
 export const TASK_DESCRIPTION =
-	"explain 讲解（默认）、decision 权衡、checkpoint 关键内容交付后邀约核对、quiz 自测、practice 动手带练。";
+	"explain 讲解（默认）、decision 权衡、checkpoint 邀约核对、quiz 自测、practice 动手带练、review 只评价已有表现，禁止加考。";
 
 export const PROJECT_DESCRIPTION = "仅有稳定项目时传入，返回项目范围、实践指导和相关跨域锚点。";
 
 export const EXPOSURE_DESCRIPTION = "关键推理在作答前的暴露情况，无法确认填 unknown。";
 
 export const RECORD_DESCRIPTION =
-	"记录单条或批量认知证据、撤回事件或导入已确认的 seed。具体概念、机制、题目、实验观察和可复用判断方法建通用名 facet，首次接触用 ai+touched，题面与参数放 example。note 必填 note_kind，仅存明确长期偏好或跨轮有效的阶段目标、学习环境、生活背景。新 solo 须 exposure='unseen'，basis 写独立推理；复述记 echo，提示后记 hint，明确误解记 gap。仅关键判断或解法改变才换 scenario，实际操作并观察结果才写 project/work。withdraw 独立成项。收到 choose 或 reclassify 时按指引修正并完整重提原批次。";
+	"能核实具体表现时加 attempt 与 scenario，顶层 exposure 指首答前。仅自述或成品不得记 solo。记录单条或批量认知证据、撤回事件或导入已确认的 seed。具体概念、机制、题目、实验观察和可复用判断方法建通用名 facet，首次接触用 ai+touched，题面与参数放 example。note 必填 note_kind，仅存明确长期偏好或跨轮有效的阶段目标、学习环境、生活背景。新 solo 须 exposure='unseen'，basis 写独立推理；复述记 echo，提示后记 hint，明确误解记 gap。仅关键判断或解法改变才换 scenario，实际操作并观察结果才写 project/work。withdraw 独立成项。收到 choose 或 reclassify 时按指引修正并完整重提原批次。";
 
 const HISTORY_RULES = `先按本题证据判断。旧例只说明当时，不能补齐当前实体、参数、因果或独立能力。查旧例用 find，若命中事件与最新例子编号不同，不拼接。仅在回忆或核实具体步骤时按编号查 detail。混合提问分开说当时和现在，以当前变更为准。只有共同机制和成立前提都对得上、且能降低理解成本时才借一例，指出边界。证据不足就直接讲本题，缺条件给最小核实动作。`;
 
-const BASE_EXECUTION_RULES = `遵循 preferences，按 evidence_level/use_as 复用。address_gap 先补相关缺口。bridge 可类比，solo_once 只引已证步骤，used 复用操作仍讲原理，stated 仅作背景，assisted 接续引导，touched 仅供回忆。${HISTORY_RULES}卡住依次用白话小例、单步变化、1 个直接前置、最小验证。`;
+const BASE_EXECUTION_RULES = `遵循 preferences，优先看 use_as 和 learning，evidence_level 只描述历史。learning.at 是最近一次记录，不代表今天；未核实不推断遗忘。区分首答前已给提示和先卡住再提示。只比较同条件的明确事前预测，不给人贴标签。按 next 只补缺的动作；goal=reference 直答，lookup 给查证方法；练习仅经同意，practice=off 不考、pause 可停、recheck_later 隔次再验、new_conditions 换条件不点明旧知。address_gap 先补相关缺口。仅 use_as=analogy 可类比，refresh_key_step 时本轮仍待核实；unclassified_contact 表示近期相关记录未标动作，不能推断能力下降。练习中 try_first 优先，先让用户判断再按需提示，solo_once 只引已证步骤，used 复用操作仍讲原理，stated 仅作背景，assisted 接续引导，touched 仅供回忆。${HISTORY_RULES}卡住依次用白话小例、单步变化、1 个直接前置、最小验证。`;
 
 const PAUSE_RULES = `反污染与硬暂停。一次只出 1 题。先查前文、题解、代码和工具输出是否透露答案或关键步骤。已透露就换条件、找错或迁移，仍能照搬就跳过。问题必须是最后一行，立即结束，不给暗示、选项、答案、追题或回执。答后分判结果与依据，缺依据不记 solo，有错指出首错和验证法。回执放反馈末。`;
 
 const TASK_GUIDES: Record<TaskMode, string> = {
+	review: `只评价已有表现。指出用户独立做到了哪一步、借助了什么、还有什么没有证据。只回答用户问的范围，缺证据就留空，不追问、不出题、不邀练。`,
 	explain: `局部直答，默认不考。复杂题选一路。源码标出入口和黑盒，沿输入追分支、状态与输出，讲朴素方案失效点、设计与验证。机制用小例推状态，多步配小表或简图。定义与证明点明前提、关键推理和边界，必要时举反例。建模先列假设，推导后回验适用条件。其余用具体例。`,
 	decision: `先给建议，说明关键约束、代价、不确定性和反转条件。选解法或模型先核对适用前提。`,
 	checkpoint: `先完整交付代码、解答或论证，点明 1 个关键条件和验证方法。可用 1 句邀练，每会话最多 1 次，未同意不出题，拒绝后不再邀练但不影响日常自动留档。`,
@@ -35,18 +39,13 @@ const TASK_GUIDES: Record<TaskMode, string> = {
 
 export function normalizeTask(raw: unknown): TaskMode {
 	if (raw === undefined || raw === null || raw === "") return "explain";
-	if (
-		raw === "explain" ||
-		raw === "decision" ||
-		raw === "checkpoint" ||
-		raw === "quiz" ||
-		raw === "practice"
-	)
-		return raw;
-	throw new Error("task must be explain, decision, checkpoint, quiz, or practice");
+	const task = TASKS.find((t) => t === raw);
+	if (task) return task;
+	throw new Error("task must be one of " + TASKS.join(", "));
 }
 
 export interface GuideOptions {
+	compare?: boolean;
 	coldStart?: boolean;
 	seedPromptUrl?: string;
 }
@@ -60,9 +59,14 @@ export function coldStartGuide(seedPromptUrl?: string): string {
 
 export function guideFor(task: TaskMode = "explain", options?: GuideOptions): string {
 	const parts = [`[Cognitive Bridge · ${task} 执行要点]`, TASK_GUIDES[task], BASE_EXECUTION_RULES];
+	if (options?.compare || task === "review") {
+		parts.push(
+			"comparison 中 latest_recorded 是最近一次已记尝试，previous_recorded 是再前一次。按事件和本轮作答核对时间，不把查询当新尝试。未标动作的接触不补猜。区分帮助后首次独立、隔次保持和自主迁移。成品标明作者，未见执行就不说已实操。",
+		);
+	}
 	if (task === "quiz" || task === "practice") {
 		parts.push(PAUSE_RULES);
-	} else if (options?.coldStart) {
+	} else if (options?.coldStart && task !== "review") {
 		parts.push(coldStartGuide(options.seedPromptUrl));
 	}
 	return parts.join("\n");
@@ -105,6 +109,15 @@ export const SEED_PROMPT_TEMPLATE = `请帮我整理一份可迁移到个人认�
 最后列出最值得我手动核实的 3 条信息。`;
 
 export const FULL_GUIDE_MARKDOWN = `# Cognitive Bridge (通用个人认知档案 · Cloud MCP)
+
+## 学习证据与选择性内化
+
+- 只问进步、能否过关或是否该停，用 task=review 和 ability，回答完就停。若明确要求继续练，比较两次时加 compare=true。核对最新记录是否就是眼前这次，未入档的回答单独使用。
+- 先核对同一动作、项目、实操条件。提示或示范之后首次独立完成不等于隔次保持。迁移需要自行认出新条件，不能直接照抄。成品已知来源时用 attempt.author 标 user、ai、joint 或 unknown，不据作者推断掌握。
+- 学习判断可传 ability（recognize 识别、recall 回忆、explain 解释、express 表达、apply 应用、diagnose 排错、transfer 迁移、boundary 边界）和本轮 goal。只了解用 reference，查用用 lookup，需独立、保持、迁移时分别用 independent、retain、transfer。不确定就省略，不默认安排复习。具体动作不混用。
+- 历史等级只作背景，优先看 use_as 和 learning 的日期、首答与帮助时点。unverified 或 unknown 不能推断遗忘。只在同条件、事前有明确预测时比较高低估，仅说这一次。自述、成品都不能证明独立。用户没获得独立机会时，不说“你需要提示”。普通讲解照常完成。
+- 出现可核对的表现时，在原事件上加 attempt 并填 scenario。按每个动作单独记，首答前是否已提示填根字段 exposure，首答后干预填 attempt.after。只有新例、有推理或操作依据、无提示且自行做对才能记 solo。basis 写观察事实，别推测心理。旧数据不补猜。
+- learning.next 指明帮助方式。先手提示只说明本次未核实，先卡住才借提示做对时下次少给一步。忘词只补词，明确用错规则用反例。练习仅用户同意后按 practice 执行，off 不考，pause 可停止重复，recheck_later 待下次，new_conditions 改关键条件且不点明旧方法，try_first 先让用户尝试。用户明确要求继续则照办。
 
 使用 \`cognitive_context\`、\`cognitive_record\`、\`cognitive_route\` 访问统一云端个人认知档案。整轮只读或用户要求不留档时跳过写入；纯交付任务跳过工具；交付附带学习或理解要求时先交付。
 

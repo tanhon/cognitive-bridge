@@ -14,6 +14,18 @@ description: Personal cognitive archive and learning assistant stored in local S
 - **自动留档**：本轮出现独立推理、新接触的具体概念/机制、暴露的误解缺口、实操结果或明确的长期偏好/跨轮背景时，在回复前合成一批调用 `record`。
 - **先问后练**：默认不主动出考题。仅在完成关键机制、推导或设计交付后，可按需用 `task=checkpoint` 在文末附 1 句轻邀约（每会话最多 1 次）；用户明确同意后才进入 `quiz` 或 `practice`。
 
+## 判断本轮需要什么帮助
+
+- 学习判断可传 ability（recognize 识别、recall 回忆、explain 解释、express 表达、apply 应用、diagnose 排错、transfer 迁移、boundary 边界）和本轮 goal。只了解用 reference，查用用 lookup，需独立、保持、迁移时分别用 independent、retain、transfer。不确定就省略，不默认安排复习。具体动作不混用。
+- 历史等级只作背景，优先看 use_as 和 learning 的日期、首答与帮助时点。unverified 或 unknown 不能推断遗忘。只在同条件、事前有明确预测时比较高低估，仅说这一次。自述、成品都不能证明独立。用户没获得独立机会时，不说“你需要提示”。普通讲解照常完成。
+- 出现可核对的表现时，在原事件上加 attempt 并填 scenario。按每个动作单独记，首答前是否已提示填根字段 exposure，首答后干预填 attempt.after。只有新例、有推理或操作依据、无提示且自行做对才能记 solo。basis 写观察事实，别推测心理。旧数据不补猜。
+- learning.next 指明帮助方式。先手提示只说明本次未核实，先卡住才借提示做对时下次少给一步。忘词只补词，明确用错规则用反例。练习仅用户同意后按 practice 执行，off 不考，pause 可停止重复，recheck_later 待下次，new_conditions 改关键条件且不点明旧方法，try_first 先让用户尝试，优先于讲解关键步骤。unclassified_contact 表示近期相关记录未标动作，不推断能力下降，不据旧成绩跳过本轮。用户明确要求继续则照办。
+
+- 只问进步、过关或能否停练，使用 `--task review` 和对应的 `--ability`。先说明已能独立完成的步骤和仍需帮助的地方，答完停止，不补题。只有明确还要练时才使用 practice，需要对照时加 `--compare`。最近已存记录未必就是眼前这次作答，先核对顺序。
+- 提示后第一次独立完成、隔一段时间再次独立完成、在不同条件下主动想起方法，分别反馈。仅知道成品是谁做的，填 attempt.author，不能据此推断本人能力。
+
+有学习证据时参照 [记录示例](references/attempts.md) 核对字段。不要把用户选择的学习目标当成练习授权。
+
 ## 命令用法
 
 将 `<SKILL_DIR>` 替换为本 `SKILL.md` 所在的目录路径，通过 `node "<SKILL_DIR>/scripts/cb.mjs"` 调用。
@@ -26,7 +38,8 @@ description: Personal cognitive archive and learning assistant stored in local S
 node "<SKILL_DIR>/scripts/cb.mjs" context --topic "分布式锁续期机制" --task explain
 node "<SKILL_DIR>/scripts/cb.mjs" context --topic "选型权衡" --task decision
 node "<SKILL_DIR>/scripts/cb.mjs" context --find "之前举过的水果盘例子"
-node "<SKILL_DIR>/scripts/cb.mjs" context --detail 12
+node "<SKILL_DIR>/scripts/cb.mjs" context --detail 12 --ability diagnose --goal independent
+node "<SKILL_DIR>/scripts/cb.mjs" context --detail 12 --ability diagnose --task review
 node "<SKILL_DIR>/scripts/cb.mjs" context --view full
 ```
 

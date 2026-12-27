@@ -33,7 +33,9 @@ const HELP_TEXT = `Cognitive Bridge 本地 CLI 与 stdio MCP
   -h, --help       显示帮助
 
 context 快捷参数（可替代或覆盖 JSON 字段）:
-  --topic <text>   --task <explain|decision|checkpoint|quiz|practice>
+  --topic <text>   --task <explain|decision|checkpoint|quiz|practice|review>  --compare
+  --ability <recognize|recall|explain|express|apply|diagnose|transfer|boundary>
+  --goal <reference|lookup|independent|retain|transfer>
   --domain <name>  --project <name>  --view <brief|full>
   --find <text>    --detail <id>     --route <name>
   --catalog        --terms <a,b,c>   --no-guide
@@ -60,7 +62,7 @@ function parseArgs(argv: string[]): ParsedArgs {
 				continue;
 			}
 			const key = arg.slice(2);
-			if (key === "catalog" || key === "no-guide") {
+			if (key === "catalog" || key === "no-guide" || key === "compare") {
 				flags[key] = true;
 				continue;
 			}
@@ -115,7 +117,17 @@ function applyContextFlags(
 	flags: Record<string, string | boolean>,
 ): Record<string, unknown> {
 	const out = { ...payload };
-	for (const key of ["topic", "task", "domain", "project", "view", "find", "route"] as const) {
+	for (const key of [
+		"ability",
+		"goal",
+		"topic",
+		"task",
+		"domain",
+		"project",
+		"view",
+		"find",
+		"route",
+	] as const) {
 		if (typeof flags[key] === "string") out[key] = flags[key];
 	}
 	if (typeof flags.detail === "string") {
@@ -124,6 +136,7 @@ function applyContextFlags(
 		out.detail = id;
 	}
 	if (flags.catalog === true) out.catalog = true;
+	if (flags.compare === true) out.compare = true;
 	if (typeof flags.terms === "string") {
 		out.terms = flags.terms
 			.split(",")
@@ -193,7 +206,7 @@ async function main(): Promise<void> {
 			>;
 			const coldStart = Boolean((ctxObj.cold_start as Record<string, unknown> | undefined)?.empty);
 			if (flags["no-guide"] !== true) {
-				ctxObj._guide = guideFor(task, { coldStart });
+				ctxObj._guide = guideFor(task, { coldStart, compare: payload.compare === true });
 			}
 			process.stdout.write(`${JSON.stringify(ctxObj)}\n`);
 			return;

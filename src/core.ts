@@ -1,3 +1,5 @@
+import { learningView, readAttempt, type Focus } from "./learning.ts";
+
 export type SqlRow = Record<string, unknown>;
 
 export interface SqlCursor {
@@ -61,6 +63,7 @@ export interface TargetRow {
 
 export interface EventRow {
 	seq?: number;
+	attempt?: string | null;
 	event: string;
 	domain: string;
 	target: number | null;
@@ -87,6 +90,7 @@ export interface GapEvidence {
 }
 
 export interface TargetSummary {
+	learning: ReturnType<typeof learningView>;
 	solo: number;
 	hands_on: number;
 	last_solo: { recorded_at: string; scenario: string; hands_on: boolean } | null;
@@ -218,6 +222,7 @@ export function initializeSchema(sql: SqlLike): void {
 			.toArray()
 			.map((c) => String(c.name)),
 	);
+	if (!eventCols.has("attempt")) sql.exec("ALTER TABLE events ADD COLUMN attempt TEXT");
 	if (!eventCols.has("principle")) {
 		sql.exec("ALTER TABLE events ADD COLUMN principle TEXT");
 	}
@@ -468,11 +473,20 @@ function principlePriority(r: EventRow): number {
 	return 0;
 }
 
-export function summarize(rows: EventRow[]): TargetSummary {
+export function summarize(history: EventRow[], focus: Focus = {}): TargetSummary {
+	const rows =
+		focus.ability || (focus.project && (focus.task === "review" || focus.compare))
+			? history.filter(
+					(r) =>
+						(!focus.ability || readAttempt(r)?.ability === focus.ability) &&
+						(!focus.project || focus.project === r.project),
+				)
+			: history;
+	const byAbility = new Map<string, Set<string>>();
 	const scenarios = new Set<string>();
 	const pending = new Map<
 		string,
-		{ scenario: string; project: string; worked: boolean; row: EventRow }
+		{ ability: string; scenario: string; project: string; worked: boolean; row: EventRow }
 	>();
 	let solo = 0;
 	let handsOn = 0;
@@ -488,7 +502,8 @@ export function summarize(rows: EventRow[]): TargetSummary {
 
 	for (const r of rows) {
 		const worked = Boolean(r.work);
-		const pKey = `${r.scenario}\0${r.project}\0${worked ? 1 : 0}`;
+		const ability = readAttempt(r)?.ability ?? "";
+		const pKey = `${ability}\0${r.scenario}\0${r.project}\0${worked ? 1 : 0}`;
 		if (r.principle && r.principle.trim()) {
 			const rank = principlePriority(r);
 			const text = r.principle.trim();
@@ -501,15 +516,19 @@ export function summarize(rows: EventRow[]): TargetSummary {
 		}
 		if (r.mode === "gap") {
 			lastGapRow = r;
-			pending.set(pKey, { scenario: r.scenario, project: r.project, worked, row: r });
+			pending.set(pKey, { ability, scenario: r.scenario, project: r.project, worked, row: r });
 		} else if (r.mode === "solo") {
 			solo += 1;
 			if (worked) handsOn += 1;
 			scenarios.add(r.scenario);
+			const bucket = byAbility.get(ability) ?? new Set<string>();
+			bucket.add(r.scenario);
+			byAbility.set(ability, bucket);
 			last = { recorded_at: r.at, scenario: r.scenario, hands_on: worked };
 			lastSoloRow = r;
 			for (const [k, item] of pending) {
 				if (
+					item.ability === ability &&
 					item.scenario === r.scenario &&
 					(!item.worked || (worked && item.project === r.project))
 				) {
@@ -536,8 +555,9 @@ export function summarize(rows: EventRow[]): TargetSummary {
 		work: r.work,
 	}));
 	const gapNames = [...new Set([...pending.values()].map((v) => v.scenario))].sort();
-	const bridge = scenarios.size >= 2 && pending.size === 0;
+	const bridge = [...byAbility.values()].some((group) => group.size >= 2) && pending.size === 0;
 	const hasGap = openGaps.length > 0;
+	const learning = learningView(rows, focus, hasGap, history);
 
 	let evidenceLevel: EvidenceLevel = "none";
 	let useAs: UseAs = "none";
@@ -572,6 +592,24 @@ export function summarize(rows: EventRow[]): TargetSummary {
 		supportRow = lastGapRow;
 	}
 
+	// Retain historical success without assuming it still holds for the requested action.
+	const latest = rows.at(-1);
+	if (
+		!hasGap &&
+		latest &&
+		(latest.mode === "hint" ||
+			latest.mode === "echo" ||
+			(latest.attempt && (learning.state !== "independent" || latest.mode !== "solo")) ||
+			byAbility.size > 1)
+	) {
+		useAs =
+			learning.state === "self_report"
+				? "background_clue"
+				: learning.state === "result_only" || byAbility.size > 1
+					? "recall_only"
+					: "continue_scaffold";
+	}
+	if (!hasGap && learning.unclassified_contact) useAs = "recall_only";
 	// Prevent weaker events (e.g. self/hint/echo) from attaching unverified principles onto solo/bridge targets.
 	const effectivePrinciple =
 		evidenceLevel === "bridge" || evidenceLevel === "solo_once"
@@ -583,6 +621,7 @@ export function summarize(rows: EventRow[]): TargetSummary {
 				: (bestPrinciple?.text ?? null);
 
 	return {
+		learning,
 		solo,
 		hands_on: handsOn,
 		last_solo: last,

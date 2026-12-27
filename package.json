@@ -13,7 +13,9 @@
 		"check": "cf workers types && vp check",
 		"format": "vp fmt",
 		"test": "vp test",
-		"test:local": "node --test local/local.test.mjs",
+		"test:local": "node --test local/local.test.mjs local/learning.test.mjs",
+		"demo:learning": "node experiments/learning_replay.mjs",
+		"demo:progress": "node experiments/learning_progress.mjs",
 		"typecheck": "cf workers types && vp check --no-fmt --no-lint"
 	},
 	"dependencies": {

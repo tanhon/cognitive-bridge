@@ -1,3 +1,4 @@
+import { abilitySchema, goalSchema, attemptSchema } from "./learning.ts";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
@@ -7,6 +8,8 @@ import {
 	guideFor,
 	MCP_INSTRUCTIONS,
 	normalizeTask,
+	RELEASE_VERSION,
+	TASKS,
 	PROJECT_DESCRIPTION,
 	RECORD_DESCRIPTION,
 	SEED_PROMPT_TEMPLATE,
@@ -71,6 +74,7 @@ const singleEventSchema = z
 			.describe(
 				"日常新增 note 必填。preference 仅限明确长期偏好；background 仅限跨轮有效的阶段目标、学习环境或生活背景。具体知识、题目、实验观察建 facet。",
 			),
+		attempt: attemptSchema.optional(),
 		exposure: z
 			.enum(["unseen", "hinted", "shown", "unknown"])
 			.optional()
@@ -137,7 +141,7 @@ export function createCognitiveServer(
 	seedPromptUrl?: string,
 ): McpServer {
 	const server = new McpServer(
-		{ name: "cognitive-bridge", version: "0.5.0" },
+		{ name: "cognitive-bridge", version: RELEASE_VERSION },
 		{ instructions: MCP_INSTRUCTIONS },
 	);
 
@@ -148,14 +152,17 @@ export function createCognitiveServer(
 			description: CONTEXT_DESCRIPTION,
 			annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 			inputSchema: z.object({
+				ability: abilitySchema.optional(),
+				compare: z
+					.boolean()
+					.optional()
+					.describe("按同一动作对照最近两次记录与帮助时点，review 默认开启"),
+				goal: goalSchema.optional(),
 				topic: z
 					.string()
 					.optional()
 					.describe("本轮核心问题或机制短线索，用于召回 topic_matches 与相关跨域 anchor_pool"),
-				task: z
-					.enum(["explain", "decision", "checkpoint", "quiz", "practice"])
-					.optional()
-					.describe(TASK_DESCRIPTION),
+				task: z.enum(TASKS).optional().describe(TASK_DESCRIPTION),
 				domain: z.string().optional().describe("知识领域名，优先复用 known_domains 中的已有名称"),
 				project: z.string().optional().describe(PROJECT_DESCRIPTION),
 				view: z.enum(["brief", "full"]).optional().describe("默认 brief；全域盘点用 full"),
@@ -197,7 +204,11 @@ export function createCognitiveServer(
 						{ type: "text" as const, text: JSON.stringify(ctxObj) },
 						{
 							type: "text" as const,
-							text: guideFor(task, { coldStart: isColdStart, seedPromptUrl }),
+							text: guideFor(task, {
+								coldStart: isColdStart,
+								seedPromptUrl,
+								compare: clean.compare === true,
+							}),
 						},
 					],
 				};

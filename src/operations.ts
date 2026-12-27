@@ -1,3 +1,4 @@
+import { encodeAttempt, type Focus } from "./learning.ts";
 import {
 	allowedKinds,
 	BRIEF_NOTE_LIMITS,
@@ -131,9 +132,10 @@ export function recordOne(
 		if (mode !== expected[signal]) throw new Error("invalid mode for signal");
 	}
 
+	const attempt = encodeAttempt(data.attempt, exposure, { mode, work, project, scenario, signal });
 	const old = sql
 		.exec(
-			"SELECT domain,target,mode,scenario,signal,basis,example,principle,note_kind,project,work FROM events WHERE event=?",
+			"SELECT domain,target,mode,scenario,signal,basis,example,principle,note_kind,project,work,attempt FROM events WHERE event=?",
 			event,
 		)
 		.toArray()[0] as unknown as EventRow | undefined;
@@ -149,7 +151,8 @@ export function recordOne(
 			(old.principle ?? null) === principle &&
 			(old.note_kind ?? null) === noteKind &&
 			old.project === project &&
-			old.work === work;
+			old.work === work &&
+			(old.attempt ?? null) === attempt;
 		const spec = data.target;
 		let sameTarget = false;
 		if (old.target === null) {
@@ -236,14 +239,19 @@ export function recordOne(
 			loc.trim(),
 		);
 	}
-	if (mode === "ai" && signal === "touched" && example !== null) {
+	if (
+		attempt &&
+		sql.exec("SELECT kind FROM targets WHERE id=?", target).toArray()[0]?.kind !== "facet"
+	)
+		throw new Error("attempt requires facet");
+	if (!attempt && mode === "ai" && signal === "touched" && example !== null) {
 		sql.exec(
-			"UPDATE events SET withdrawn=1 WHERE target=? AND mode='ai' AND signal='touched' AND example IS NOT NULL AND withdrawn=0",
+			"UPDATE events SET withdrawn=1 WHERE target=? AND mode='ai' AND signal='touched' AND attempt IS NULL AND example IS NOT NULL AND withdrawn=0",
 			target,
 		);
 	}
 	sql.exec(
-		"INSERT INTO events(event,domain,target,mode,scenario,signal,basis,example,principle,note_kind,project,work) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+		"INSERT INTO events(event,domain,target,mode,scenario,signal,basis,example,principle,note_kind,project,work,attempt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
 		event,
 		domain,
 		target,
@@ -256,6 +264,7 @@ export function recordOne(
 		noteKind,
 		project,
 		work,
+		attempt,
 	);
 	if (mode === "note" && noteKind !== null) {
 		ctx.insertedNotes?.push({ index: ctx.index, event, domain, note_kind: noteKind, basis });
@@ -266,6 +275,7 @@ export function recordOne(
 function normalizeSeedEntry(raw: unknown): Record<string, unknown> {
 	if (!isRecord(raw)) throw new Error("each seed entry needs an object");
 	if ("withdraw" in raw) throw new Error("seed import does not allow withdraw");
+	if (raw.attempt !== undefined) throw new Error("seed cannot set attempt");
 	if (raw.work != null || raw.scenario != null || raw.frame != null || raw.exposure != null) {
 		throw new Error("seed import cannot set scenario, work, frame, or exposure");
 	}
@@ -594,7 +604,7 @@ export function recordInput(sql: SqlLike, data: Record<string, unknown>): Record
 	return recordWithReview(sql, data).response;
 }
 
-export function showRoute(sql: SqlLike, name: string): Record<string, unknown> {
+export function showRoute(sql: SqlLike, name: string, focus: Focus = {}): Record<string, unknown> {
 	const row = sql.exec("SELECT * FROM routes WHERE name=?", name).toArray()[0];
 	if (!row) throw new Error("unknown route");
 	const stepIds = JSON.parse(String(row.steps)) as number[];
@@ -603,10 +613,11 @@ export function showRoute(sql: SqlLike, name: string): Record<string, unknown> {
 		const evts = sql
 			.exec("SELECT rowid AS seq,* FROM events WHERE target=? AND withdrawn=0 ORDER BY rowid", item)
 			.toArray() as unknown as EventRow[];
-		const s = summarize(evts);
+		const s = summarize(evts, focus);
 		return {
 			...target,
 			bridge: s.bridge,
+			learning: s.learning,
 			solo: s.solo,
 			hands_on: s.hands_on,
 			gaps: s.gaps,

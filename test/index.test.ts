@@ -16,15 +16,72 @@ function vault(name = `test-${crypto.randomUUID()}`) {
 	};
 }
 
+it("stores attempts in Workers and round-trips exposure and ability through snapshots", async () => {
+	const v = vault();
+	const ev = {
+		event: "learning-worker",
+		target: { new: "比较操作的适用条件" },
+		domain: "实验",
+		mode: "solo",
+		scenario: "重复提交",
+		basis: "指出需要比对业务标识",
+		exposure: "unseen",
+		attempt: {
+			ability: "boundary",
+			source: "reasoning",
+			first: "pass",
+			fresh: true,
+			transfer: "spontaneous",
+		},
+	};
+	await v.record(ev);
+	const w = vault();
+	await w.importData(await v.exportData());
+	expect(
+		(await w.context({ detail: 1, ability: "boundary", task: "practice", goal: "transfer" }))
+			.detail_state,
+	).toMatchObject({ learning: { transfer_pass: true, practice: "pause" } });
+	expect(
+		(await w.context({ detail: 1, ability: "boundary", task: "review" })).detail_state,
+	).toMatchObject({
+		learning: {
+			practice: "off",
+			next: "feedback_only",
+			comparison: { previous_recorded: null, latest_recorded: { first: "pass" } },
+		},
+	});
+	expect((await w.context({ detail: 1, ability: "explain" })).detail_state).toMatchObject({
+		learning: { state: "unverified" },
+	});
+});
 it("serves health, OpenAPI spec, OAuth metadata, and rejects unauthenticated API/MCP", async () => {
 	const health = await exports.default.fetch("https://example.com/health");
 	expect(health.status).toBe(200);
-	expect(await health.json()).toMatchObject({ service: "cognitive-bridge-mcp", status: "ok" });
+	expect(await health.json()).toMatchObject({
+		service: "cognitive-bridge-mcp",
+		status: "ok",
+		version: "0.6.0",
+	});
 
 	const specRes = await exports.default.fetch("https://example.com/openapi.json");
+	expect(await specRes.clone().json()).toMatchObject({ info: { version: "0.6.0" } });
 	expect(specRes.status).toBe(200);
 	const spec = (await specRes.json()) as { openapi: string; paths: Record<string, unknown> };
 	expect(spec.openapi).toBe("3.1.0");
+	expect(spec).toMatchObject({
+		components: {
+			schemas: {
+				Attempt: { type: "object" },
+				ContextRequest: {
+					properties: {
+						ability: { type: "string" },
+						compare: { type: "boolean" },
+						task: { enum: expect.arrayContaining(["review"]) },
+					},
+				},
+			},
+		},
+	});
 	expect(Object.keys(spec.paths)).toEqual(["/api/context", "/api/record", "/api/route"]);
 
 	const prm = await exports.default.fetch(
@@ -242,13 +299,44 @@ it("shares one unified Durable Object database across Streamable HTTP /mcp and R
 		capabilities: {},
 		clientInfo: { name: "test-client", version: "1.0.0" },
 	});
-	expect((init.result?.serverInfo as { name: string }).name).toBe("cognitive-bridge");
+	expect(init.result?.serverInfo).toMatchObject({ name: "cognitive-bridge", version: "0.6.0" });
 	expect(String(init.result?.instructions ?? "")).toContain("Cognitive Bridge");
 	expect(String(init.result?.instructions ?? "")).toContain("2～4 步链路位置");
 
 	const listed = await mcpRpc("tools/list", {}, 2);
 	const toolNames = (listed.result?.tools as Array<{ name: string }>).map((t) => t.name).sort();
 	expect(toolNames).toEqual(["cognitive_context", "cognitive_record", "cognitive_route"]);
+	expect(listed.result?.tools).toEqual(
+		expect.arrayContaining([
+			expect.objectContaining({
+				name: "cognitive_context",
+				inputSchema: expect.objectContaining({
+					properties: expect.objectContaining({
+						compare: expect.any(Object),
+						task: expect.objectContaining({ enum: expect.arrayContaining(["review"]) }),
+					}),
+				}),
+			}),
+			expect.objectContaining({
+				name: "cognitive_record",
+				inputSchema: expect.objectContaining({
+					properties: expect.objectContaining({ attempt: expect.any(Object) }),
+				}),
+			}),
+		]),
+	);
+	const review = await mcpRpc(
+		"tools/call",
+		{
+			name: "cognitive_context",
+			arguments: { task: "review", ability: "diagnose", compare: true, view: "brief" },
+		},
+		20,
+	);
+	const blocks = review.result?.content as Array<{ text: string }>;
+	expect(JSON.parse(blocks[0].text)).toMatchObject({ task: "review", ability: "diagnose" });
+	expect(blocks[1].text).toContain("不出题");
+	expect(blocks[1].text).not.toContain("冷启动提示");
 
 	// Empty vault -> both /mcp and /api/context emit optional cold_start metadata and non-forcing hint
 	const emptyMcpCtx = await mcpRpc(

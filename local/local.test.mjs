@@ -249,6 +249,78 @@ test("Local stdio MCP serves initialize, tools/list, and tools/call against loca
 		);
 		const ctxBody = JSON.parse(ctx.result.content[0].text);
 		assert.equal(ctxBody.facets.length, 1);
+		const trial = await rpc(
+			"tools/call",
+			{
+				name: "cognitive_record",
+				arguments: {
+					events: [
+						{
+							event: "mcp/trial",
+							target: recBody.target,
+							domain: "agent定制",
+							mode: "hint",
+							scenario: "传输故障",
+							basis: "先没定位，提示后发现换行问题",
+							exposure: "unseen",
+							attempt: {
+								ability: "diagnose",
+								source: "reasoning",
+								first: "stuck",
+								after: "hint_pass",
+								prediction: "can",
+								fresh: true,
+								comparable: true,
+							},
+						},
+					],
+				},
+			},
+			5,
+		);
+		assert.equal(trial.result.isError, undefined);
+		const actual = await rpc(
+			"tools/call",
+			{
+				name: "cognitive_context",
+				arguments: {
+					detail: recBody.target,
+					ability: "diagnose",
+					goal: "independent",
+					task: "review",
+				},
+			},
+			6,
+		);
+		assert.equal(
+			JSON.parse(actual.result.content[0].text).detail_state.learning.calibration,
+			"possible_overestimate",
+		);
+		const review = JSON.parse(actual.result.content[0].text).detail_state.learning;
+		assert.equal(review.comparison.latest_recorded.after, "hint_pass");
+		assert.equal(review.practice, "off");
+		assert.match(actual.result.content[1].text, /不出题/);
+		const cli = runCli(
+			[
+				"context",
+				"--db",
+				db,
+				"--detail",
+				String(recBody.target),
+				"--ability",
+				"diagnose",
+				"--goal",
+				"lookup",
+				"--compare",
+			],
+			"{}",
+		);
+		assert.equal(cli.status, 0, cli.stderr);
+		assert.equal(JSON.parse(cli.stdout).detail_state.learning.next, "show_how_to_verify");
+		assert.equal(
+			JSON.parse(cli.stdout).detail_state.learning.comparison.latest_recorded.first,
+			"stuck",
+		);
 		assert.match(ctx.result.content[1].text, /Cognitive Bridge · explain 执行要点/);
 	} finally {
 		child.stdin.end();

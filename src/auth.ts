@@ -1,9 +1,13 @@
+import { z } from "zod";
+import { abilitySchema, goalSchema, attemptSchema } from "./learning.ts";
 import { AuthorizationError, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { exports as workerExports } from "cloudflare:workers";
 import {
 	EXPOSURE_DESCRIPTION,
 	guideFor,
 	normalizeTask,
+	RELEASE_VERSION,
+	TASKS,
 	PROJECT_DESCRIPTION,
 	RECORD_DESCRIPTION,
 	SEED_PROMPT_TEMPLATE,
@@ -67,7 +71,7 @@ function openApiSpec(origin: string) {
 		openapi: "3.1.0",
 		info: {
 			title: "Cognitive Bridge API",
-			version: "0.5.0",
+			version: RELEASE_VERSION,
 			description:
 				"个人通用认知档案接口：支持双轨触发、topic/project/task 跨域检索、exposure 严格 solo 门禁与冷启动 seed 导入。",
 		},
@@ -75,16 +79,20 @@ function openApiSpec(origin: string) {
 		components: {
 			securitySchemes: { bearerAuth: { type: "http", scheme: "bearer" } },
 			schemas: {
+				Attempt: z.toJSONSchema(attemptSchema, { target: "draft-2020-12" }),
 				ContextRequest: {
 					type: "object",
 					properties: {
+						ability: { type: "string", enum: abilitySchema.options },
+						compare: { type: "boolean", description: "对照同一能力最近两次表现，review 自动开启" },
+						goal: { type: "string", enum: goalSchema.options },
 						topic: {
 							type: "string",
 							description: "本轮问题短线索，召回 topic_matches 与相关跨域 anchor_pool",
 						},
 						task: {
 							type: "string",
-							enum: ["explain", "decision", "checkpoint", "quiz", "practice"],
+							enum: TASKS,
 							description: TASK_DESCRIPTION,
 						},
 						domain: { type: "string", description: "领域名，优先复用 known_domains" },
@@ -146,6 +154,7 @@ function openApiSpec(origin: string) {
 							description:
 								"日常新增 note 必填（preference 长期偏好；background 阶段目标/学习环境/生活背景）",
 						},
+						attempt: { $ref: "#/components/schemas/Attempt" },
 						exposure: {
 							type: "string",
 							enum: ["unseen", "hinted", "shown", "unknown"],
@@ -220,6 +229,7 @@ function openApiSpec(origin: string) {
 						work: { type: "string" },
 						kind: { type: "string", enum: ["facet", "term"] },
 						frame: { type: "string", enum: ["slice", "chain", "boundary"] },
+						attempt: { $ref: "#/components/schemas/Attempt" },
 						events: { type: "array", items: { $ref: "#/components/schemas/RecordEvent" } },
 						seed: {
 							type: "array",
@@ -308,6 +318,7 @@ export const DefaultHandler = {
 		if ((url.pathname === "/" || url.pathname === "/health") && request.method === "GET") {
 			return Response.json({
 				service: "cognitive-bridge-mcp",
+				version: RELEASE_VERSION,
 				status: "ok",
 				mcp: "/mcp",
 				openapi: "/openapi.json",
@@ -395,7 +406,11 @@ export const DefaultHandler = {
 					const isColdStart = Boolean(coldStartObj?.empty);
 					const seedPromptUrl = `${url.origin}/seed-prompt`;
 					if (isColdStart && coldStartObj) coldStartObj.seed_prompt_url = seedPromptUrl;
-					ctxObj._guide = guideFor(task, { coldStart: isColdStart, seedPromptUrl });
+					ctxObj._guide = guideFor(task, {
+						coldStart: isColdStart,
+						seedPromptUrl,
+						compare: body.compare === true,
+					});
 					return new Response(JSON.stringify(ctxObj), { headers: jsonHeaders });
 				}
 				if (url.pathname === "/api/record") {
