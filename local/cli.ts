@@ -34,7 +34,8 @@ const HELP_TEXT = `Cognitive Bridge 本地 CLI 与 stdio MCP
 
 context 快捷参数（可替代或覆盖 JSON 字段）:
   --topic <text>   --task <explain|decision|checkpoint|quiz|practice|review>  --compare
-  --ability <recognize|recall|explain|express|apply|diagnose|transfer|boundary>
+  --ability <recognize|recall|explain|express|apply|diagnose|transfer|boundary|design|trace|implement|verify>
+  --turn <start|hint|feedback|solution>  --given-level <0..3>
   --goal <reference|lookup|independent|retain|transfer>
   --domain <name>  --project <name>  --view <brief|full>
   --find <text>    --detail <id>     --route <name>
@@ -119,6 +120,7 @@ function applyContextFlags(
 	const out = { ...payload };
 	for (const key of [
 		"ability",
+		"turn",
 		"goal",
 		"topic",
 		"task",
@@ -129,6 +131,11 @@ function applyContextFlags(
 		"route",
 	] as const) {
 		if (typeof flags[key] === "string") out[key] = flags[key];
+	}
+	if (flags["given-level"] !== undefined) {
+		if (typeof flags["given-level"] !== "string" || !/^[0-3]$/.test(flags["given-level"]))
+			throw new Error("--given-level 应为 0..3");
+		out.given_level = Number(flags["given-level"]);
 	}
 	if (typeof flags.detail === "string") {
 		const id = Number(flags.detail);
@@ -206,7 +213,11 @@ async function main(): Promise<void> {
 			>;
 			const coldStart = Boolean((ctxObj.cold_start as Record<string, unknown> | undefined)?.empty);
 			if (flags["no-guide"] !== true) {
-				ctxObj._guide = guideFor(task, { coldStart, compare: payload.compare === true });
+				ctxObj._guide = guideFor(task, {
+					coldStart,
+					projectCoach: ctxObj.project_coach,
+					compare: payload.compare === true,
+				});
 			}
 			process.stdout.write(`${JSON.stringify(ctxObj)}\n`);
 			return;

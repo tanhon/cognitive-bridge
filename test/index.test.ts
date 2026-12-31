@@ -16,6 +16,40 @@ function vault(name = `test-${crypto.randomUUID()}`) {
 	};
 }
 
+it("restores a project route in Workers without promoting oral evidence to execution", async () => {
+	const v = vault();
+	const result = await v.route({
+		name: "排查",
+		domain: "工具",
+		steps: [{ new: "重复排队" }],
+		training: { project: "queue", units: [{ ability: "design", goal: "independent" }] },
+	});
+	expect(result.project).toBe("queue");
+	await v.record({
+		project: "queue",
+		domain: "工具",
+		target: result.current,
+		mode: "hint",
+		exposure: "unseen",
+		event: "assisted-design",
+		scenario: "双击",
+		basis: "卡住后在给出反例时补上判断",
+		attempt: {
+			ability: "design",
+			source: "reasoning",
+			first: "stuck",
+			after: "hint_pass",
+			hint_level: 2,
+		},
+	});
+	const w = vault();
+	await w.importData(await v.exportData());
+	expect(await w.context({ route: "排查", task: "practice" })).toMatchObject({
+		project_scope: { hands_on: 0 },
+		project_coach: { action: "retry", level: 0, hint_target: 1, wait: true },
+	});
+});
+
 it("stores attempts in Workers and round-trips exposure and ability through snapshots", async () => {
 	const v = vault();
 	const ev = {
@@ -60,11 +94,11 @@ it("serves health, OpenAPI spec, OAuth metadata, and rejects unauthenticated API
 	expect(await health.json()).toMatchObject({
 		service: "cognitive-bridge-mcp",
 		status: "ok",
-		version: "0.6.0",
+		version: "0.7.0",
 	});
 
 	const specRes = await exports.default.fetch("https://example.com/openapi.json");
-	expect(await specRes.clone().json()).toMatchObject({ info: { version: "0.6.0" } });
+	expect(await specRes.clone().json()).toMatchObject({ info: { version: "0.7.0" } });
 	expect(specRes.status).toBe(200);
 	const spec = (await specRes.json()) as { openapi: string; paths: Record<string, unknown> };
 	expect(spec.openapi).toBe("3.1.0");
@@ -299,7 +333,7 @@ it("shares one unified Durable Object database across Streamable HTTP /mcp and R
 		capabilities: {},
 		clientInfo: { name: "test-client", version: "1.0.0" },
 	});
-	expect(init.result?.serverInfo).toMatchObject({ name: "cognitive-bridge", version: "0.6.0" });
+	expect(init.result?.serverInfo).toMatchObject({ name: "cognitive-bridge", version: "0.7.0" });
 	expect(String(init.result?.instructions ?? "")).toContain("Cognitive Bridge");
 	expect(String(init.result?.instructions ?? "")).toContain("2～4 步链路位置");
 
@@ -462,6 +496,22 @@ it("shares one unified Durable Object database across Streamable HTTP /mcp and R
 	expect(ctxJson._guide).toContain("[Cognitive Bridge · decision 执行要点]");
 	expect(ctxJson._guide).not.toContain("冷启动提示");
 
+	const projectHint = await exports.default.fetch("https://example.com/api/context", {
+		method: "POST",
+		headers: { Authorization: "Bearer test-bearer-token", "Content-Type": "application/json" },
+		body: JSON.stringify({
+			project: "playground",
+			ability: "verify",
+			task: "practice",
+			turn: "hint",
+			given_level: 1,
+		}),
+	});
+	expect(projectHint.status).toBe(200);
+	expect(await projectHint.json()).toMatchObject({
+		project_coach: { action: "give_one_hint", level: 2, wait: true },
+		_guide: expect.stringContaining("项目带练"),
+	});
 	const seedPromptRes = await exports.default.fetch("https://example.com/seed-prompt");
 	expect(seedPromptRes.status).toBe(200);
 	expect(await seedPromptRes.text()).toContain("认知基线草案");

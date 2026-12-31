@@ -1,6 +1,6 @@
 ---
 name: cognitive-bridge
-description: Personal cognitive archive and learning assistant stored in local SQLite (~/.cognitive-bridge/knowledge.db). Use when explaining concepts, source code, or problems, weighing decisions, recalling prior understanding or examples, managing learning routes, or capturing new reasoning evidence, gaps, and preferences.
+description: Personal cognitive archive and learning assistant stored in local SQLite (~/.cognitive-bridge/knowledge.db). Use when explaining concepts, source code, or problems, weighing decisions, recalling prior understanding or examples, guiding project practice with fading hints, managing learning routes, or capturing new reasoning evidence, gaps, and preferences.
 ---
 
 # Cognitive Bridge（本地优先个人认知档案）
@@ -14,9 +14,16 @@ description: Personal cognitive archive and learning assistant stored in local S
 - **自动留档**：本轮出现独立推理、新接触的具体概念/机制、暴露的误解缺口、实操结果或明确的长期偏好/跨轮背景时，在回复前合成一批调用 `record`。
 - **先问后练**：默认不主动出考题。仅在完成关键机制、推导或设计交付后，可按需用 `task=checkpoint` 在文末附 1 句轻邀约（每会话最多 1 次）；用户明确同意后才进入 `quiz` 或 `practice`。
 
+## 项目学习
+
+- “帮我看懂”先导读一小段业务。“带我练到能自己讲、改或验证”和已约定带练后的“继续”直接进 `practice`。澄清一个细节后接回原任务。用户要查资料、完整讲解、口述稿或整理文件，直接交付。项目名和学习路线本身不代表用户同意参加测验。
+- 查询和记录都传稳定的 `project`，口述和推演也要传。只有本人实操并观察到结果才填 `work`。按 `project_routes` 找回路线，用 `route` 续接或用 `topic` 加 `ability` 定位一个动作。没有路线时先选一个可观察的业务结果。
+- 按 `project_coach` 控制单轮。先讲必要业务背景，`turn=start` 留一个判断，随即停。若讲解已泄题就换例。卡住用 `turn=hint` 并传本题已给的最高级 `given_level`，只补一级再停。答后用 `feedback` 分清独立部分、提示部分和待验证部分，不追加题。明确索要全解才在练习中用 `solution`。只问进步用 `review`。
+- 记录真实首答与实际最高帮助 `attempt.hint_level`。新例先独立尝试，参考 `hint_target` 少给一级。等真正答过再判断，禁止把工具建议当用户表现。未归属线索 `unassigned_evidence` 仅供核对。详见 [project-practice.md](references/project-practice.md)。
+
 ## 判断本轮需要什么帮助
 
-- 学习判断可传 ability（recognize 识别、recall 回忆、explain 解释、express 表达、apply 应用、diagnose 排错、transfer 迁移、boundary 边界）和本轮 goal。只了解用 reference，查用用 lookup，需独立、保持、迁移时分别用 independent、retain、transfer。不确定就省略，不默认安排复习。具体动作不混用。
+- 学习判断可传 ability（recognize 识别、recall 回忆、explain 解释、express 表达、apply 应用、diagnose 排错、transfer 迁移、boundary 边界、design 设计、trace 追踪、implement 修改、verify 验证）和本轮 goal。只了解用 reference，查用用 lookup，需独立、保持、迁移时分别用 independent、retain、transfer。不确定就省略，不默认安排复习。具体动作不混用。
 - 历史等级只作背景，优先看 use_as 和 learning 的日期、首答与帮助时点。unverified 或 unknown 不能推断遗忘。只在同条件、事前有明确预测时比较高低估，仅说这一次。自述、成品都不能证明独立。用户没获得独立机会时，不说“你需要提示”。普通讲解照常完成。
 - 出现可核对的表现时，在原事件上加 attempt 并填 scenario。按每个动作单独记，首答前是否已提示填根字段 exposure，首答后干预填 attempt.after。只有新例、有推理或操作依据、无提示且自行做对才能记 solo。basis 写观察事实，别推测心理。旧数据不补猜。
 - learning.next 指明帮助方式。先手提示只说明本次未核实，先卡住才借提示做对时下次少给一步。忘词只补词，明确用错规则用反例。练习仅用户同意后按 practice 执行，off 不考，pause 可停止重复，recheck_later 待下次，new_conditions 改关键条件且不点明旧方法，try_first 先让用户尝试，优先于讲解关键步骤。unclassified_contact 表示近期相关记录未标动作，不推断能力下降，不据旧成绩跳过本轮。用户明确要求继续则照办。
@@ -93,7 +100,7 @@ EOF
 
 ```bash
 node "<SKILL_DIR>/scripts/cb.mjs" route <<'EOF'
-{"name":"redis-concurrency","domain":"后端开发","goal":"掌握高并发锁与缓存一致性"}
+{"name":"redis-concurrency","domain":"后端开发","goal":"掌握高并发锁与缓存一致性","steps":[{"new":"锁的失效边界"},{"new":"缓存一致性验证"}]}
 EOF
 ```
 
@@ -106,7 +113,7 @@ node "<SKILL_DIR>/scripts/cb.mjs" export --out cognitive-backup.json
 node "<SKILL_DIR>/scripts/cb.mjs" import --file cognitive-backup.json
 ```
 
-当 `context` 返回 `cold_start.empty: true` 时，先正常完成用户当前问题，再在文末用 2～3 句轻提示：可以直接边聊边记，或运行 `seed-prompt` 复制导出提示词到常用 AI 生成脱敏草案，经用户审阅确认后再通过 `record` 的 `seed` 分支入库。
+当 `context` 返回 `cold_start.empty: true` 且本轮不在带练、自测或复盘中时，先正常完成用户当前问题，再在文末用 2～3 句轻提示：可以直接边聊边记，或运行 `seed-prompt` 复制导出提示词到常用 AI 生成脱敏草案，经用户审阅确认后再通过 `record` 的 `seed` 分支入库。
 
 ### 5. 执行约定
 

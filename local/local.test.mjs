@@ -300,6 +300,46 @@ test("Local stdio MCP serves initialize, tools/list, and tools/call against loca
 		assert.equal(review.comparison.latest_recorded.after, "hint_pass");
 		assert.equal(review.practice, "off");
 		assert.match(actual.result.content[1].text, /不出题/);
+		const plan = await rpc(
+			"tools/call",
+			{
+				name: "cognitive_route",
+				arguments: {
+					name: "联调",
+					domain: "agent定制",
+					steps: [recBody.target],
+					training: { project: "playground", units: [{ ability: "trace", goal: "independent" }] },
+				},
+			},
+			7,
+		);
+		assert.equal(plan.result.isError, undefined);
+		const helped = await rpc(
+			"tools/call",
+			{
+				name: "cognitive_context",
+				arguments: { route: "联调", task: "practice", turn: "hint", given_level: 1 },
+			},
+			8,
+		);
+		const coach = JSON.parse(helped.result.content[0].text).project_coach;
+		assert.deepEqual(
+			[coach.action, coach.ability, coach.level, coach.wait],
+			["give_one_hint", "trace", 2, true],
+		);
+		assert.match(helped.result.content[1].text, /项目带练/);
+		assert.ok(helped.result.content[1].text.includes(coach.instruction));
+		assert.doesNotMatch(helped.result.content[1].text, /问题放最后一行/);
+		const solution = await rpc(
+			"tools/call",
+			{
+				name: "cognitive_context",
+				arguments: { route: "联调", task: "practice", turn: "solution" },
+			},
+			9,
+		);
+		assert.match(solution.result.content[1].text, /完整解法/);
+		assert.doesNotMatch(solution.result.content[1].text, /只问这一件事|只给这一级/);
 		const cli = runCli(
 			[
 				"context",

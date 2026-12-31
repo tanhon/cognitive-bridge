@@ -11,6 +11,10 @@ export const abilitySchema = z.enum([
 	"diagnose",
 	"transfer",
 	"boundary",
+	"design",
+	"trace",
+	"implement",
+	"verify",
 ]);
 export const goalSchema = z.enum(["reference", "lookup", "independent", "retain", "transfer"]);
 export const exposureSchema = z.enum(["unseen", "hinted", "shown", "unknown"]);
@@ -24,6 +28,13 @@ export const attemptSchema = z.strictObject({
 	source: z
 		.enum(["reasoning", "operation", "result", "report"])
 		.describe("有依据的推理、本人操作、仅有结果或自述。"),
+	hint_level: z
+		.number()
+		.int()
+		.min(0)
+		.max(4)
+		.optional()
+		.describe("本次实际最高帮助 0 无提示，1 方向，2 场景，3 机制，4 完整解法。未知省略。"),
 	author: z
 		.enum(["user", "ai", "joint", "unknown"])
 		.optional()
@@ -75,12 +86,23 @@ export function encodeAttempt(raw: unknown, exposure: unknown, facts: Facts): st
 	if (raw === undefined) return null;
 	const a = storedSchema.parse({ ...attemptSchema.parse(raw), exposure: exposure ?? "unknown" });
 	const { mode, work, project, scenario, signal } = facts;
+	if (a.hint_level !== undefined) {
+		const shown = a.exposure === "shown" || a.after === "shown";
+		const hinted = a.exposure === "hinted" || a.after === "hint_pass" || a.transfer === "prompted";
+		const level = a.hint_level;
+		if (
+			shown ? level !== 4 : hinted ? level < 1 || level > 3 : level !== 0 || a.exposure !== "unseen"
+		)
+			throw new Error("hint_level conflicts with exposure, transfer or after");
+	}
 	if (a.author && a.source !== "result") throw new Error("author only applies to result");
 	if (!scenario || !["self", "ai", "solo", "gap", "hint", "echo"].includes(mode)) {
 		throw new Error("attempt needs a facet and a scenario");
 	}
 	if (a.source === "operation" && (!project || !work))
 		throw new Error("operation needs project and work");
+	if (mode === "solo" && a.ability === "implement" && a.source !== "operation")
+		throw new Error("implement needs observed operation");
 	if (work && a.source !== "operation")
 		throw new Error("attempt work requires an observed operation");
 	if ((mode === "self") !== (a.source === "report"))
@@ -123,12 +145,14 @@ function observation(a: Attempt) {
 	if (a.source === "report") return "self_report";
 	if (a.source === "result") return "result_only";
 	if (a.exposure === "shown") return "repeated";
-	if (a.exposure === "hinted" || a.transfer === "prompted") return "prompted_first";
+	if (a.exposure === "hinted") return "prompted_first";
+	if (a.after === "hint_pass" && a.first === "stuck") return "recovered_with_hint";
+	if (a.first === "wrong" && a.after === "hint_pass") return "rule_error";
+	if (a.transfer === "prompted" && a.first === "pass") return "unknown";
 	if (a.exposure !== "unseen") return "unknown";
 	if (a.after === "self_corrected") return "self_corrected";
 	if (a.first === "wrong") return "rule_error";
-	if (a.first === "stuck")
-		return a.after === "hint_pass" ? "recovered_with_hint" : "recall_blocked";
+	if (a.first === "stuck") return "recall_blocked";
 	return independent(a) ? "independent" : "unknown";
 }
 
@@ -166,6 +190,7 @@ function snapshot(row?: EventRow) {
 		at: row.at,
 		scenario: row.scenario,
 		source: a?.source,
+		hint_level: a?.hint_level,
 		author: a?.author,
 		first: a?.first,
 		exposure: a?.exposure,
@@ -292,6 +317,8 @@ export function learningView(rows: EventRow[], focus: Focus, hasGap: boolean, hi
 		at: latest?.at ?? null,
 		state,
 		author: a?.author,
+		first: focus.project ? a?.first : undefined,
+		hint_level: a?.hint_level,
 		independent_after_help:
 			afterHelp && validOrder ? (spaced ? "spaced" : "within_interval") : undefined,
 		comparison:

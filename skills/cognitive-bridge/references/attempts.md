@@ -49,11 +49,13 @@
 ```
 
 - 顶层 exposure 只描述首答之前。AI 已点明关键方向填 hinted，已给答案填 shown，不清楚填 unknown。若 AI 抢先提示后用户完成，mode=hint，first=pass，exposure=hinted，省略 after。无法判断无提示会怎样。
-- ability 填实际观察到的动作。recognize 识别、recall 回忆、explain 解释原理、express 组织表达、apply 应用、diagnose 排错、transfer 迁移、boundary 判断边界。讲清现象却忘了术语时区分 explain 和 recall。
+- ability 填实际观察到的动作。recognize 识别、recall 回忆、explain 解释原理、express 组织表达、apply 应用、diagnose 排错、transfer 迁移、boundary 判断边界、design 设计、trace 追踪、implement 实际修改、verify 验证。讲清现象却忘了术语时区分 explain 和 recall。
 - source 填 reasoning 或 operation 时，basis 应能定位到本人说出的关键判断或实际操作。operation 另需 project 和 work。只见成品用 result，配 ai + touched。自述用 report 配 self。外部代做无法排除，不把“有仓库、有截图”当成独立证据。
 - first 记录 pass、stuck、wrong 或 unknown。明确套错规则才用 gap + wrong，写出错用的条件。卡住没答案可用 ai + touched 和 stuck。首答卡住或错误才有 after，可填 hint_pass、shown 或 self_corrected。自行纠正须未被提示，后续用同一场景的新例再验。
 - fresh 表示不能照搬已知答案。独立做对新例、有直接依据、未提前透露关键步骤才记 solo。prediction 仅在事前明确说能或不能独立完成该动作时填 can 或 cannot。comparable 只在对照的动作、难度和帮助条件相符时填 true。缺项宁可不判断。
 - 变式真正改变关键条件时，主动联系原理记 transfer=spontaneous，被点明联系记 prompted。仅换数字不算。沿用同一动作比较跨场景表现，避免把一次解释升级为独立实操。
+
+项目里的口述、推理也传 `project`。`implement` 的独立通过需本人操作并写 `work`，只提出测试设计可用 `verify` 和 `reasoning`，没有实操次数。`attempt.hint_level` 可选，指实际最高帮助。首答前已提示与首答后才得到提示分开记录，详见 [project-practice.md](project-practice.md)。
 
 ## 怎么接着帮
 

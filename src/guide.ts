@@ -1,26 +1,28 @@
-export const RELEASE_VERSION = "0.6.0";
+export const RELEASE_VERSION = "0.7.0";
 export const TASKS = ["explain", "decision", "checkpoint", "quiz", "practice", "review"] as const;
 export type TaskMode = (typeof TASKS)[number];
 
 export const MCP_INSTRUCTIONS = `Cognitive Bridge 个人认知档案与学习助手
 - 理解原理、拆解源码或题目、权衡方案、日常复盘与个人决策、找回旧知、表达偏好或困惑、展现独立判断或盲区时，先调 cognitive_context。日常用 brief，按需传 topic、domain、project、route、task（普通讲解用 topic，明确找旧例用 find，核对指定记录用 detail）。纯机械交付跳过。
+- 熟悉项目时，项目名随查询和记录传 project，只有本人实际操作并观察结果才写 work。“带我熟悉到能独立讲、改或验证”和已约定带练时的“继续”用 practice，传 route 或 topic + ability。首尝用 turn=start，求助用 hint 和 given_level，答后用 feedback，明确要答案用 solution。一次留一个判断。普通导读用 explain。
 - 只问表现、是否过关或能否停练，用 task=review 和 ability，答完停。比较两次并继续练习才用 practice + compare=true。记录 attempt 时分清提示前后，成品已知作者写 author。
 - 关键机制、推导、模型或工程设计值得核对时用 checkpoint 收尾。仅用户主动要求或明确同意后进入 quiz/practice，跨域练习同样适用。
 - 追问细节时用一行标出 2～4 步链路位置，答后回到主线。
 - 有新证据时在回复前合成一批调用 cognitive_record。收到 choose、reclassify 或可修正的参数错误时，本次未提交，按提示修正后同轮完整重提，保留其他事件和原事件键。只读或要求不留档时跳过写入。空库经用户确认后再 seed。仅 saved/withdrawn/seeded 后附一行 📝 回执。`;
 
 export const CONTEXT_DESCRIPTION =
-	"查询个人认知证据、学习路线与本轮任务指南。可传 ability 聚焦一种动作、goal 指定本轮学习目标。默认 brief，按需传 topic、domain、project、route、task，讲解用 topic，查旧例用 find，核实指定编号用 detail。";
+	"查询个人认知证据、学习路线与本轮任务指南。项目带练按当前动作传 turn 和 ability，沿用路线传 route，只有项目名时可从 project_routes 找回路线再查。可传 ability 聚焦一种动作、goal 指定本轮学习目标。默认 brief，按需传 topic、domain、project、route、task，讲解用 topic，查旧例用 find，核实指定编号用 detail。";
 
 export const TASK_DESCRIPTION =
-	"explain 讲解（默认）、decision 权衡、checkpoint 邀约核对、quiz 自测、practice 动手带练、review 只评价已有表现，禁止加考。";
+	"explain 讲解（默认）、decision 权衡、checkpoint 邀约核对、quiz 自测、practice 已同意的带练（含项目推演和动手）、review 只评价已有表现，禁止加考。";
 
-export const PROJECT_DESCRIPTION = "仅有稳定项目时传入，返回项目范围、实践指导和相关跨域锚点。";
+export const PROJECT_DESCRIPTION =
+	"项目学习即传稳定项目名，包括读源码、讨论、推理和口述，无须已实操。";
 
 export const EXPOSURE_DESCRIPTION = "关键推理在作答前的暴露情况，无法确认填 unknown。";
 
 export const RECORD_DESCRIPTION =
-	"能核实具体表现时加 attempt 与 scenario，顶层 exposure 指首答前。仅自述或成品不得记 solo。记录单条或批量认知证据、撤回事件或导入已确认的 seed。具体概念、机制、题目、实验观察和可复用判断方法建通用名 facet，首次接触用 ai+touched，题面与参数放 example。note 必填 note_kind，仅存明确长期偏好或跨轮有效的阶段目标、学习环境、生活背景。新 solo 须 exposure='unseen'，basis 写独立推理；复述记 echo，提示后记 hint，明确误解记 gap。仅关键判断或解法改变才换 scenario，实际操作并观察结果才写 project/work。withdraw 独立成项。收到 choose 或 reclassify 时按指引修正并完整重提原批次。";
+	"能核实具体表现时加 attempt 与 scenario，顶层 exposure 指首答前。仅自述或成品不得记 solo。记录单条或批量认知证据、撤回事件或导入已确认的 seed。具体概念、机制、题目、实验观察和可复用判断方法建通用名 facet，首次接触用 ai+touched，题面与参数放 example。note 必填 note_kind，仅存明确长期偏好或跨轮有效的阶段目标、学习环境、生活背景。新 solo 须 exposure='unseen'，basis 写独立推理；复述记 echo，提示后记 hint，明确误解记 gap。仅关键判断或解法改变才换 scenario，讨论或口述也写 project，只有本人实操并观察结果才写 work。withdraw 独立成项。收到 choose 或 reclassify 时按指引修正并完整重提原批次。";
 
 const HISTORY_RULES = `先按本题证据判断。旧例只说明当时，不能补齐当前实体、参数、因果或独立能力。查旧例用 find，若命中事件与最新例子编号不同，不拼接。仅在回忆或核实具体步骤时按编号查 detail。混合提问分开说当时和现在，以当前变更为准。只有共同机制和成立前提都对得上、且能降低理解成本时才借一例，指出边界。证据不足就直接讲本题，缺条件给最小核实动作。`;
 
@@ -45,6 +47,7 @@ export function normalizeTask(raw: unknown): TaskMode {
 }
 
 export interface GuideOptions {
+	projectCoach?: unknown;
 	compare?: boolean;
 	coldStart?: boolean;
 	seedPromptUrl?: string;
@@ -57,8 +60,56 @@ export function coldStartGuide(seedPromptUrl?: string): string {
 	return `冷启动提示（空库·非强制）：先正常完成用户本轮问题，再在文末用 2～3 句轻量提示（每会话最多 1 次，用户跳过或拒绝不再追问）：当前认知档案为空，可直接继续聊让我边聊边记；如果想快速建档，也可以① 用 1～2 句告诉我你的背景和讲解偏好，或② 复制 ${promptRef} 里的提示词到常用 AI 生成脱敏基线草案，你确认后再发给我用 cognitive_record(seed) 写入。严禁强迫完成冷启动，也不要在用户未确认前写入猜测。`;
 }
 
+const PROJECT_RULES = `按 project_coach 的 action 和 instruction 执行一次。只对首尝用一句话定位当前业务环节，只补必要背景。项目已有代码、讲义和上轮答案均可能泄题，能照抄就换一个关键条件。首尝让用户推理，不展示设计、调用链、机制、代码或面试答案。每次只交出一个判断给用户。
+start 从 L0 开始，卡住才用 hint，传本题已给的最高级 given_level，每次只升一级。hint_target 是换例后尝试减少的帮助量，用户仍可求助。wait=true 时在单题或单条提示处立即停，不自答、不加题或回执。hold 也停。feedback 核对 last_recorded 是否就是本轮。以实际首答为准，分开说独立完成、借助提示和未验证，只补首个缺口，停下等回应。用户要完整答案用 solution 直接给。pause 或 recheck_later 时不加题。
+有新证据按当前项目和动作记录，exposure 只看首答前，after 记首答后，hint_level 记实际最高帮助，未知省略。unassigned_evidence 只供核对，不得认领或计入。同一条件下有明确事前预测才校准。路线和 suggested_ability 只供参考，不自动推进。只在已同意的范围内继续，用户改要讲解、文档或暂停时立刻切换。`;
+
+// Keep the live instruction specific to one turn, even when the client reads only the guide.
+function currentProjectGuide(coach: unknown) {
+	if (!coach || typeof coach !== "object" || !("action" in coach)) return PROJECT_RULES;
+	const instruction =
+		"instruction" in coach && typeof coach.instruction === "string" ? coach.instruction : "";
+	switch (coach.action) {
+		case "try_first":
+		case "retry":
+			return (
+				"先用一个业务例子讲清输入、输出和必要约束。若前文或源码已给出关键答案，换一个不能照抄的条件。" +
+				instruction +
+				"只问这一件事，问题放最后一行，立即停。不附提示、选项、参考答案、追问或回执。"
+			);
+		case "give_one_hint":
+			return (
+				instruction +
+				"只给这一级提示，留出用户推理的一步，立即停。不叠加第二个提示、答案、追问或回执。"
+			);
+		case "feedback":
+			return (
+				"先核实 last_recorded 是否就是这次作答。分开说独立完成、提示后完成和未验证的部分。有同条件的明确事前预测才校准。" +
+				instruction
+			);
+		default:
+			return instruction;
+	}
+}
+
 export function guideFor(task: TaskMode = "explain", options?: GuideOptions): string {
+	if (options?.projectCoach && (task === "practice" || task === "quiz")) {
+		return [
+			`[Cognitive Bridge · ${task} 项目带练]`,
+			currentProjectGuide(options.projectCoach),
+			"项目口述也记 project，实操才写 work。记录实际首答前的 exposure、首答后的 after 和最高 hint_level。未归属线索不能算成绩。路线不自动推进。",
+			options.compare
+				? "比较同一动作与条件的最近两次作答，核对提示时点，未记录的本轮回答单独判断。"
+				: "",
+		]
+			.filter(Boolean)
+			.join("\n");
+	}
 	const parts = [`[Cognitive Bridge · ${task} 执行要点]`, TASK_GUIDES[task], BASE_EXECUTION_RULES];
+	if (options?.projectCoach && task === "explain")
+		parts.push(
+			"按 project_coach.instruction 控制导读范围。若用户已明确要求带练或正在续练，改用 practice 取当前动作。只查资料、要完整答案和整理文档时直接交付。旧项目线索 unassigned_evidence 不算本项目成绩。",
+		);
 	if (options?.compare || task === "review") {
 		parts.push(
 			"comparison 中 latest_recorded 是最近一次已记尝试，previous_recorded 是再前一次。按事件和本轮作答核对时间，不把查询当新尝试。未标动作的接触不补猜。区分帮助后首次独立、隔次保持和自主迁移。成品标明作者，未见执行就不说已实操。",
@@ -110,6 +161,12 @@ export const SEED_PROMPT_TEMPLATE = `请帮我整理一份可迁移到个人认�
 
 export const FULL_GUIDE_MARKDOWN = `# Cognitive Bridge (通用个人认知档案 · Cloud MCP)
 
+## 项目带练
+
+用户说“带我练到能自己讲、改、排错、验证”等，已明确长期带练的后续“继续”，均用 practice。只问“熟悉项目”时先简短导读，可一次询问是否要练；已有路线本身不能代替同意。用 project + topic 或指定 route 恢复当前步骤，核对具体目标可加 detail。可选动作包括 design 设计、boundary 反例、trace 追踪源码、explain 原理、express 口述、implement 修改、diagnose 排错、verify 验证和 transfer 迁移。可跳过无关动作。
+${PROJECT_RULES}
+保存路线时可加 training，包含稳定项目名 project 和与 steps 一一对应的 units，每项单独选 ability、goal。查阅型步骤用 explain。推进需显式更改 current，不因讲过或记录过而前进。
+
 ## 学习证据与选择性内化
 
 - 只问进步、能否过关或是否该停，用 task=review 和 ability，回答完就停。若明确要求继续练，比较两次时加 compare=true。核对最新记录是否就是眼前这次，未入档的回答单独使用。
@@ -146,8 +203,8 @@ export const FULL_GUIDE_MARKDOWN = `# Cognitive Bridge (通用个人认知档案
   - \`decision\`：先给建议，说明关键约束、代价、不确定性与反转条件；选解法或模型先核对适用前提。
 - **主动带练轨（先问后进）**：
   - \`checkpoint\`：完成关键机制、模型、推导或工程设计交付后收尾，点明 1 个关键条件及验证方法，最多附 1 句轻邀约（每会话最多 1 次；拒练不影响日常自动轨）。
-  - \`quiz\` 与 \`practice\`（用户同意后进入）：**一次只出 1 题 + 硬暂停**（题后立即结束，禁暗示/选项/答案/追题/回执）。出题前先查答案或关键步骤是否已暴露，必须改用未揭晓预测、补推关键一步、找错、反事实变条件或异域迁移；答后分判结果与依据，缺依据不记 \`solo\`。
-  - \`practice\`：有真实项目与 \`guidance\`（\`slice / chain / boundary / shrink\`）时按其控范围并渐进撤定位支架；无项目时优先本题、再看路线当前步（\`route.current\`），有相关缺口先补、缺证据从单步起，要求一份可核对的推导、图表或操作记录。仅本人在真实项目/实验中操作并观察结果才写 \`project/work\`，书本演算记在 \`basis/example\`。
+  - \`quiz\` 与 \`practice\`（用户同意后进入）：**一次只出 1 题 + 硬暂停**（首题后立即结束，禁暗示/选项/答案/追题/回执；后续项目求助、反馈或要完整答案按 project_coach 切换）。出题前先查答案或关键步骤是否已暴露，必须改用未揭晓预测、补推关键一步、找错、反事实变条件或异域迁移；答后分判结果与依据，缺依据不记 \`solo\`。
+  - \`practice\`：项目按 project_coach 优先。有真实项目与 \`guidance\`（\`slice / chain / boundary / shrink\`）时按其控范围并渐进撤定位支架；无项目时优先本题、再看路线当前步（\`route.current\`），有相关缺口先补、缺证据从单步起，要求一份可核对的推导、图表或操作记录。围绕具体项目的推理、口述也写 \`project\`。仅本人在真实项目/实验中操作并观察结果才写 \`work\`。
 - 卡住时按 4 级降级（白话小例 → 单步变化 → 1 个直接前置 → 最小验证），不讲教科书通史。
 
 ## 3. 自然留档、严格门禁与冷启动

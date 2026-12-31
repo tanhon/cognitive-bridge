@@ -236,8 +236,16 @@ export function initializeSchema(sql: SqlLike): void {
 		domain TEXT NOT NULL,
 		goal TEXT NOT NULL DEFAULT '',
 		steps TEXT NOT NULL,
-		current INTEGER NOT NULL REFERENCES targets(id)
+		current INTEGER NOT NULL REFERENCES targets(id),
+		training TEXT
 	)`);
+	if (
+		!sql
+			.exec("PRAGMA table_info(routes)")
+			.toArray()
+			.some((c) => c.name === "training")
+	)
+		sql.exec("ALTER TABLE routes ADD COLUMN training TEXT");
 }
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
@@ -475,7 +483,7 @@ function principlePriority(r: EventRow): number {
 
 export function summarize(history: EventRow[], focus: Focus = {}): TargetSummary {
 	const rows =
-		focus.ability || (focus.project && (focus.task === "review" || focus.compare))
+		focus.ability || focus.project
 			? history.filter(
 					(r) =>
 						(!focus.ability || readAttempt(r)?.ability === focus.ability) &&
@@ -530,7 +538,8 @@ export function summarize(history: EventRow[], focus: Focus = {}): TargetSummary
 				if (
 					item.ability === ability &&
 					item.scenario === r.scenario &&
-					(!item.worked || (worked && item.project === r.project))
+					item.project === r.project &&
+					(!item.worked || worked)
 				) {
 					pending.delete(k);
 				}

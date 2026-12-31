@@ -1,3 +1,4 @@
+import { projectCoach, parseTraining, unassigned } from "./project.ts";
 import { abilitySchema, goalSchema, readAttempt, importAttempt, type Focus } from "./learning.ts";
 import {
 	BRIEF_NOTE_LIMITS,
@@ -319,16 +320,15 @@ function teachingPrinciple(state: TargetSummary): string | null {
 }
 
 // 先按完整记录检索，再裁剪。明确回忆走独立的 matches / detail，不放开其他命中。
-function topicEvidence(sql: SqlLike, id: number, state: TargetSummary, brief: boolean) {
+function topicEvidence(rows: EventRow[], state: TargetSummary, brief: boolean) {
 	return {
 		principle: brief ? teachingPrinciple(state) : state.principle,
 		support_event: brief ? null : state.support_event,
-		latest_example: brief ? null : latestExample(sql, id),
+		latest_example: brief ? null : latestExample(rows),
 	};
 }
 
 function topicMatches(
-	sql: SqlLike,
 	targets: Map<number, TargetRow>,
 	histories: Map<number, EventRow[]>,
 	states: Map<number, TargetSummary>,
@@ -379,7 +379,7 @@ function topicMatches(
 			open_gaps: state.open_gaps,
 			learning: state.learning,
 			last_solo: state.last_solo,
-			...topicEvidence(sql, target.id, state, brief),
+			...topicEvidence(histories.get(target.id) ?? [], state, brief),
 			match_source: source,
 		};
 	});
@@ -593,11 +593,11 @@ function projectView(
 	for (const [item, state] of states) {
 		gaps.push(...state.open_gaps.filter((g) => g.project === project));
 		for (const r of histories.get(item) ?? []) {
+			if (r.project) known.add(r.project);
 			if (r.mode === "solo" && r.project) {
-				known.add(r.project);
 				if (r.project === project) {
 					if (r.work) handsOn += 1;
-					if (targets.get(item)?.frame === "chain") chain.add(r.scenario);
+					if (r.work && targets.get(item)?.frame === "chain") chain.add(r.scenario);
 				}
 			}
 		}
@@ -630,25 +630,21 @@ function projectView(
 	};
 	return { view, summary: { shown: gaps.length, total: totalGaps } };
 }
-
-function latestExample(sql: SqlLike, item: number): { event: string; example: string } | null {
-	const row = sql
-		.exec(
-			"SELECT event,example FROM events WHERE target=? AND withdrawn=0 AND trim(example)<>'' ORDER BY rowid DESC LIMIT 1",
-			item,
-		)
-		.toArray()[0];
-	return row ? { event: String(row.event), example: String(row.example) } : null;
+function latestExample(rows: EventRow[]) {
+	const row = rows.findLast((r) => r.example?.trim());
+	return row ? { event: row.event, example: row.example } : null;
 }
 
-function targetDetailState(sql: SqlLike, item: number, focus: Focus): Record<string, unknown> {
+function targetDetailState(
+	sql: SqlLike,
+	item: number,
+	focus: Focus,
+	evts: EventRow[],
+): Record<string, unknown> {
 	const row = sql.exec("SELECT * FROM targets WHERE id=?", item).toArray()[0] as unknown as
 		| TargetRow
 		| undefined;
 	if (!row) throw new Error("unknown detail target");
-	const evts = sql
-		.exec("SELECT rowid AS seq,* FROM events WHERE target=? AND withdrawn=0 ORDER BY rowid", item)
-		.toArray() as unknown as EventRow[];
 	if (row.kind === "term") {
 		let sw: EventRow | undefined;
 		for (let i = evts.length - 1; i >= 0; i--) {
@@ -660,7 +656,10 @@ function targetDetailState(sql: SqlLike, item: number, focus: Focus): Record<str
 		return { ...row, gloss: Boolean(sw && sw.mode === "gloss_on") };
 	}
 	const abilities = new Set(
-		evts.map((r) => readAttempt(r)?.ability).filter((a) => a !== undefined),
+		evts
+			.filter((r) => !focus.project || r.project === focus.project)
+			.map((r) => readAttempt(r)?.ability)
+			.filter((a) => a !== undefined),
 	);
 	return {
 		...row,
@@ -743,7 +742,6 @@ function briefFacets(
 }
 
 function briefMatches(
-	sql: SqlLike,
 	targets: Map<number, TargetRow>,
 	histories: Map<number, EventRow[]>,
 	clue: string,
@@ -775,7 +773,7 @@ function briefMatches(
 	}
 	scored.sort((a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1] || a.key[2] - b.key[2]);
 	const shown = scored.slice(0, BRIEF_MATCHES).map(({ target, hit }) => {
-		const latest = latestExample(sql, target.id);
+		const latest = latestExample(histories.get(target.id) ?? []);
 		let matched: Record<string, unknown> | null = null;
 		if (hit) {
 			matched =
@@ -803,7 +801,7 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 	const task = normalizeTask(data.task);
 	const topic = queryText(field(data, "topic", true));
 	let domain = folded(field(data, "domain", true));
-	const project = "project" in data ? folded(field(data, "project")) : null;
+	let project = "project" in data ? folded(field(data, "project")) : null;
 	if (data.compare !== undefined && typeof data.compare !== "boolean")
 		throw new Error("compare must be boolean");
 	const focus: Focus = {
@@ -813,21 +811,30 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 		task,
 		project,
 	};
-	if (
-		(focus.goal === "reference" || focus.goal === "lookup") &&
-		(task === "quiz" || task === "practice")
-	)
-		throw new Error("reference/lookup 不自动带练，请改用 explain 或在明确同意练习后调整本轮目标");
 	let routeInfo: Record<string, unknown> | null = null;
 	if ("route" in data) {
-		routeInfo = showRoute(sql, field(data, "route"), focus);
-		if (domain && routeInfo.domain !== domain) throw new Error("route outside domain");
-		if (!domain) domain = String(routeInfo.domain);
+		const plan = showRoute(sql, field(data, "route"), focus);
+		routeInfo = plan;
+		if (domain && plan.domain !== domain) throw new Error("route outside domain");
+		if (!domain) domain = String(plan.domain);
+		if (typeof plan.project === "string" && plan.unit) {
+			project = plan.project;
+			focus.project = project;
+			const unit = plan.unit as Pick<Focus, "ability" | "goal">;
+			focus.ability ??= unit.ability;
+			focus.goal ??= unit.goal;
+		}
 	}
+	const practicing = task === "quiz" || task === "practice";
+	if ((data.turn !== undefined || data.given_level !== undefined) && (!project || !practicing))
+		throw new Error("turn and given_level require project practice or quiz");
+	if ((focus.goal === "reference" || focus.goal === "lookup") && practicing)
+		throw new Error("reference/lookup 不自动带练，请改用 explain 或在明确同意练习后调整本轮目标");
+	if (project && practicing) focus.goal ??= "independent";
 	const needCrossInitially =
 		Boolean(data.catalog) ||
 		"find" in data ||
-		"project" in data ||
+		project !== null ||
 		"terms" in data ||
 		Boolean(topic) ||
 		!domain;
@@ -973,10 +980,23 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 			seed_prompt_path: "/seed-prompt",
 		};
 	}
+	// The raw history stays available only for cross-domain analogies and unassigned clues.
+	const scoped =
+		project && (topic || "find" in data || "detail" in data)
+			? new Map([...histories].map(([k, list]) => [k, list.filter((r) => r.project === project)]))
+			: histories;
 	const matchedIds = new Set<number>();
+	let matched: number | undefined;
 	if (topic) {
-		const tm = topicMatches(sql, targets, histories, states, topic, brief);
+		const tm = topicMatches(targets, scoped, states, topic, brief);
 		result.topic_matches = tm;
+		const exact = tRows.filter(
+			(t) =>
+				t.kind === "facet" &&
+				(!domain || t.domain === domain) &&
+				searchText(t.label) === searchText(topic),
+		);
+		if (exact.length === 1) matched = exact[0].id;
 		for (const m of tm) matchedIds.add(Number(m.id));
 	}
 	if (routeInfo) result.route = routeInfo;
@@ -991,11 +1011,44 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 	if (project !== null) {
 		const pv = projectView(project, targets, histories, states, brief);
 		Object.assign(result, pv.view);
+		const plans = sql
+			.exec("SELECT name,training FROM routes WHERE training IS NOT NULL ORDER BY name")
+			.toArray()
+			.map((r) => ({
+				name: String(r.name),
+				project: String(JSON.parse(String(r.training)).project),
+			}));
+		result.known_projects = [
+			...new Set([...pv.view.known_projects, ...plans.map((p) => p.project)]),
+		].sort();
+		result.project_routes = plans.filter((p) => p.project === project).map((p) => p.name);
+		const id =
+			"detail" in data ? integer(data.detail) : routeInfo ? Number(routeInfo.current) : matched;
+		const rows = id !== undefined ? (histories.get(id) ?? []) : [];
+		const skillFocus = practicing
+			? { ...focus, ability: focus.ability ?? ("design" as const) }
+			: focus;
+		result.project_coach = projectCoach(
+			data,
+			skillFocus,
+			id,
+			id !== undefined ? summarize(rows, skillFocus) : undefined,
+			routeInfo?.project
+				? ((routeInfo.next_unit as Pick<Focus, "ability"> | undefined) ?? null)
+				: undefined,
+		);
+		const legacy = unassigned(rows, focus);
+		if (legacy.length) result.unassigned_evidence = legacy;
 		if (brief) summary.project_gaps = pv.summary;
 	}
 	const wantsPool = Boolean(topic) || project !== null || !domain || localFacets.length < 3;
 	if (loadedAll && wantsPool) {
-		result.anchor_pool = buildAnchorPool(targets, histories, states, matchedIds, {
+		// Cross-domain analogies are separate from scoped evidence of project competence.
+		const anchors =
+			project && !focus.ability
+				? new Map([...targets.keys()].map((id) => [id, summarize(histories.get(id) ?? [])]))
+				: states;
+		result.anchor_pool = buildAnchorPool(targets, histories, anchors, matchedIds, {
 			domain,
 			topic,
 			project,
@@ -1007,12 +1060,22 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 	}
 	if ("detail" in data) {
 		const item = integer(data.detail);
-		result.detail_state = targetDetailState(sql, item, focus);
-		result.detail = sql
-			.exec("SELECT * FROM events WHERE target=? AND withdrawn=0 ORDER BY rowid DESC LIMIT 6", item)
-			.toArray()
-			.map((row) => ({ ...row, attempt: readAttempt(row as unknown as EventRow) }));
-		result.latest_example = latestExample(sql, item);
+		const rows =
+			scoped.get(item) ??
+			(loadedAll
+				? []
+				: (sql
+						.exec(
+							"SELECT rowid AS seq,* FROM events WHERE target=? AND withdrawn=0 ORDER BY rowid",
+							item,
+						)
+						.toArray() as unknown as EventRow[]));
+		result.detail_state = targetDetailState(sql, item, focus, rows);
+		result.detail = rows
+			.slice(-6)
+			.reverse()
+			.map((row) => ({ ...row, seq: undefined, attempt: readAttempt(row) }));
+		result.latest_example = latestExample(rows);
 	}
 	if ("find" in data) {
 		const clue = folded(field(data, "find"));
@@ -1029,7 +1092,7 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 			}>
 		).filter((n) => [n.basis, n.domain, n.event].some((v) => folded(v).includes(clue)));
 		if (brief) {
-			const bm = briefMatches(sql, targets, histories, clue);
+			const bm = briefMatches(targets, scoped, clue);
 			result.matches = bm.shown;
 			summary.matches = bm.summary;
 			result.note_matches = noteHits.slice(0, BRIEF_MATCHES);
@@ -1040,7 +1103,7 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 		} else {
 			const matches: Array<Record<string, unknown>> = [];
 			for (const [i, t] of targets) {
-				const evts = histories.get(i) ?? [];
+				const evts = scoped.get(i) ?? [];
 				if (evts.length === 0) continue;
 				if (
 					folded(t.label).includes(clue) ||
@@ -1050,7 +1113,7 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 						),
 					)
 				) {
-					matches.push({ ...t, latest_example: latestExample(sql, i) });
+					matches.push({ ...t, latest_example: latestExample(evts) });
 				}
 			}
 			result.matches = matches;
@@ -1113,12 +1176,20 @@ export function importSnapshot(
 	}
 	for (const r of routes as Array<Record<string, unknown>>) {
 		sql.exec(
-			"INSERT OR IGNORE INTO routes(name,domain,goal,steps,current) VALUES(?,?,?,?,?)",
+			"INSERT OR IGNORE INTO routes(name,domain,goal,steps,current,training) VALUES(?,?,?,?,?,?)",
 			r.name,
 			r.domain,
 			r.goal ?? "",
 			typeof r.steps === "string" ? r.steps : JSON.stringify(r.steps),
 			r.current,
+			r.training == null
+				? null
+				: JSON.stringify(
+						parseTraining(
+							typeof r.training === "string" ? JSON.parse(r.training) : r.training,
+							(typeof r.steps === "string" ? JSON.parse(r.steps) : r.steps).length,
+						),
+					),
 		);
 		rCount++;
 	}

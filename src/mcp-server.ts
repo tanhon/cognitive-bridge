@@ -1,3 +1,4 @@
+import { turnSchema, givenSchema, trainingSchema } from "./project.ts";
 import { abilitySchema, goalSchema, attemptSchema } from "./learning.ts";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -79,7 +80,7 @@ const singleEventSchema = z
 			.enum(["unseen", "hinted", "shown", "unknown"])
 			.optional()
 			.describe(EXPOSURE_DESCRIPTION),
-		project: z.string().optional().describe("实际操作所属的稳定项目名。"),
+		project: z.string().optional().describe(PROJECT_DESCRIPTION),
 		work: z.string().optional().describe("本人实际完成的操作及观察结果。"),
 		kind: z.enum(["facet", "term"]).optional(),
 		frame: z.enum(["slice", "chain", "boundary"]).optional(),
@@ -153,6 +154,12 @@ export function createCognitiveServer(
 			annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 			inputSchema: z.object({
 				ability: abilitySchema.optional(),
+				turn: turnSchema
+					.optional()
+					.describe(
+						"项目带练：start 首尝，hint 求助，feedback 只反馈，solution 明确索要完整答案。",
+					),
+				given_level: givenSchema.optional().describe("仅 hint：本题已给的最高提示级别 0–3。"),
 				compare: z
 					.boolean()
 					.optional()
@@ -206,6 +213,7 @@ export function createCognitiveServer(
 							type: "text" as const,
 							text: guideFor(task, {
 								coldStart: isColdStart,
+								projectCoach: ctxObj.project_coach,
 								seedPromptUrl,
 								compare: clean.compare === true,
 							}),
@@ -272,6 +280,11 @@ export function createCognitiveServer(
 				name: z.string().describe("路线名称"),
 				domain: z.string().optional().describe("创建或替换 steps 时必填领域名"),
 				goal: z.string().optional().describe("路线最终目标"),
+				training: trainingSchema
+					.optional()
+					.describe(
+						"可选项目路线。project 为项目名，units 与 steps 一一对应，每步指定 ability 和 goal。",
+					),
 				steps: z.array(targetSpecSchema).optional().describe("有序同域 facet 目标数组"),
 				current: z.number().int().nonnegative().optional().describe("当前所在步骤的整数目标 ID"),
 			}),

@@ -1,3 +1,4 @@
+import { parseTraining } from "./project.ts";
 import { encodeAttempt, type Focus } from "./learning.ts";
 import {
 	allowedKinds,
@@ -120,8 +121,7 @@ export function recordOne(
 	}
 	if ((mode === "solo" || mode === "gap") && !scenario)
 		throw new Error("solo/gap needs a scenario");
-	if ((mode === "solo" || mode === "gap") && work && !project)
-		throw new Error("hands-on work needs a project");
+	if (work && !project) throw new Error("hands-on work needs a project");
 	if (noteKind !== null) {
 		if (mode !== "note" || (noteKind !== "preference" && noteKind !== "background")) {
 			throw new Error("note_kind must be preference or background on note events");
@@ -246,8 +246,9 @@ export function recordOne(
 		throw new Error("attempt requires facet");
 	if (!attempt && mode === "ai" && signal === "touched" && example !== null) {
 		sql.exec(
-			"UPDATE events SET withdrawn=1 WHERE target=? AND mode='ai' AND signal='touched' AND attempt IS NULL AND example IS NOT NULL AND withdrawn=0",
+			"UPDATE events SET withdrawn=1 WHERE target=? AND project=? AND mode='ai' AND signal='touched' AND attempt IS NULL AND example IS NOT NULL AND withdrawn=0",
 			target,
+			project,
 		);
 	}
 	sql.exec(
@@ -608,14 +609,33 @@ export function showRoute(sql: SqlLike, name: string, focus: Focus = {}): Record
 	const row = sql.exec("SELECT * FROM routes WHERE name=?", name).toArray()[0];
 	if (!row) throw new Error("unknown route");
 	const stepIds = JSON.parse(String(row.steps)) as number[];
-	const steps = stepIds.map((item) => {
+	const training = parseTraining(
+		typeof row.training === "string" ? JSON.parse(row.training) : undefined,
+		stepIds.length,
+	);
+	if (training && focus.project && focus.project !== training.project)
+		throw new Error("route outside project");
+	const stepIndex = stepIds.indexOf(Number(row.current));
+	const unit = training?.units[stepIndex];
+	const steps = stepIds.map((item, index) => {
 		const target = sql.exec("SELECT id,label,frame FROM targets WHERE id=?", item).toArray()[0];
 		const evts = sql
 			.exec("SELECT rowid AS seq,* FROM events WHERE target=? AND withdrawn=0 ORDER BY rowid", item)
 			.toArray() as unknown as EventRow[];
-		const s = summarize(evts, focus);
+		const spec = training?.units[index];
+		const active = item === Number(row.current);
+		const stepFocus = spec
+			? {
+					...focus,
+					project: training?.project,
+					ability: (active ? focus.ability : undefined) ?? spec.ability,
+					goal: (active ? focus.goal : undefined) ?? spec.goal,
+				}
+			: focus;
+		const s = summarize(evts, stepFocus);
 		return {
 			...target,
+			unit: spec,
 			bridge: s.bridge,
 			learning: s.learning,
 			solo: s.solo,
@@ -629,6 +649,9 @@ export function showRoute(sql: SqlLike, name: string, focus: Focus = {}): Record
 		name: row.name,
 		domain: row.domain,
 		goal: row.goal,
+		project: training?.project,
+		unit,
+		next_unit: training?.units[stepIndex + 1],
 		current: Number(row.current),
 		steps,
 	};
@@ -643,6 +666,12 @@ export function routeOp(sql: SqlLike, data: Record<string, unknown>): Record<str
 		const committedMax = Number(
 			sql.exec("SELECT COALESCE(MAX(id), 0) AS m FROM targets").toArray()[0].m ?? 0,
 		);
+		const training = parseTraining(data.training, data.steps.length);
+		if (
+			!training &&
+			sql.exec("SELECT 1 FROM routes WHERE name=? AND training IS NOT NULL", name).toArray().length
+		)
+			throw new Error("include training when replacing project route steps");
 		const steps = data.steps.map((spec) =>
 			resolveTarget(sql, domain, spec, ["facet"], null, null, committedMax),
 		);
@@ -651,19 +680,25 @@ export function routeOp(sql: SqlLike, data: Record<string, unknown>): Record<str
 			throw new Error("steps must be unique and contain current");
 		}
 		sql.exec(
-			`INSERT INTO routes(name,domain,goal,steps,current) VALUES(?,?,?,?,?)
-			 ON CONFLICT(name) DO UPDATE SET domain=excluded.domain,goal=excluded.goal,steps=excluded.steps,current=excluded.current`,
+			`INSERT INTO routes(name,domain,goal,steps,current,training) VALUES(?,?,?,?,?,?)
+			 ON CONFLICT(name) DO UPDATE SET domain=excluded.domain,goal=excluded.goal,steps=excluded.steps,current=excluded.current,training=excluded.training`,
 			name,
 			domain,
 			field(data, "goal", true),
 			JSON.stringify(steps),
 			current,
+			training ? JSON.stringify(training) : null,
 		);
-	} else if ("current" in data || "goal" in data) {
+	} else if ("current" in data || "goal" in data || "training" in data) {
 		const plan = showRoute(sql, name);
 		const current = integer(data.current ?? plan.current);
 		const stepIds = (plan.steps as Array<{ id: number }>).map((s) => s.id);
 		if (!stepIds.includes(current)) throw new Error("current must be a route step");
+		if ("training" in data) {
+			const training = parseTraining(data.training, stepIds.length);
+			if (!training) throw new Error("training required");
+			sql.exec("UPDATE routes SET training=? WHERE name=?", JSON.stringify(training), name);
+		}
 		const goal = "goal" in data ? field(data, "goal", true) : String(plan.goal);
 		sql.exec("UPDATE routes SET current=?,goal=? WHERE name=?", current, goal, name);
 	}

@@ -1,5 +1,7 @@
 # Cognitive Bridge 自动路由
 
+- **项目带练**：项目导读、推理、口述和实操都传 project。只有本人操作且观察结果才写 work。明确要求独立讲解、修改或验证的带练，以及约定后的“继续”，用 task=practice、route 或 topic + ability。按 project_coach 一次留一步给用户。首尝 turn=start，求助 turn=hint 带 given_level，答后 turn=feedback 校准并停，明确要全解用 turn=solution。记录实际 hint_level。一般导读、整理文档、只问进步不追加练习。
+
 - 只问“我过关了吗、和上次相比呢、可以停了吗”时用 task=review 和具体 ability，答后停止。需要对照又明确要求继续练时用 practice 并传 compare=true。先按记录顺序核对，未记录的本轮回答另看。首次脱离提示、间隔后再次完成、自发迁移分别判断。
 
 - **日常自动轨**：当用户理解概念/原理/源码/题目、权衡方案、日常复盘与决策、找回旧知、表达偏好或困惑时，按 `cognitive-bridge` skill 先读取本机认知上下文，再结合已有背景与偏好作答；出现独立推理、新概念接触、误解缺口或明确长期偏好/跨轮背景时，在回复前合并一次写入。

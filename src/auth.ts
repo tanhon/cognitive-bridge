@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { turnSchema, givenSchema, trainingSchema } from "./project.ts";
 import { abilitySchema, goalSchema, attemptSchema } from "./learning.ts";
 import { AuthorizationError, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { exports as workerExports } from "cloudflare:workers";
@@ -84,6 +85,12 @@ function openApiSpec(origin: string) {
 					type: "object",
 					properties: {
 						ability: { type: "string", enum: abilitySchema.options },
+						turn: {
+							type: "string",
+							enum: turnSchema.options,
+							description: "项目带练时的本轮动作，默认 start。",
+						},
+						given_level: z.toJSONSchema(givenSchema, { target: "draft-2020-12" }),
 						compare: { type: "boolean", description: "对照同一能力最近两次表现，review 自动开启" },
 						goal: { type: "string", enum: goalSchema.options },
 						topic: {
@@ -160,8 +167,11 @@ function openApiSpec(origin: string) {
 							enum: ["unseen", "hinted", "shown", "unknown"],
 							description: EXPOSURE_DESCRIPTION,
 						},
-						project: { type: "string" },
-						work: { type: "string" },
+						project: { type: "string", description: PROJECT_DESCRIPTION },
+						work: {
+							type: "string",
+							description: "本人实际完成的操作及观察结果。口述、推理或仅有成品时省略。",
+						},
 						kind: { type: "string", enum: ["facet", "term"] },
 						frame: { type: "string", enum: ["slice", "chain", "boundary"] },
 					},
@@ -225,8 +235,11 @@ function openApiSpec(origin: string) {
 							enum: ["unseen", "hinted", "shown", "unknown"],
 							description: EXPOSURE_DESCRIPTION,
 						},
-						project: { type: "string" },
-						work: { type: "string" },
+						project: { type: "string", description: PROJECT_DESCRIPTION },
+						work: {
+							type: "string",
+							description: "本人实际完成的操作及观察结果。口述、推理或仅有成品时省略。",
+						},
 						kind: { type: "string", enum: ["facet", "term"] },
 						frame: { type: "string", enum: ["slice", "chain", "boundary"] },
 						attempt: { $ref: "#/components/schemas/Attempt" },
@@ -247,6 +260,7 @@ function openApiSpec(origin: string) {
 						name: { type: "string" },
 						domain: { type: "string" },
 						goal: { type: "string" },
+						training: z.toJSONSchema(trainingSchema, { target: "draft-2020-12" }),
 						steps: { type: "array", items: {} },
 						current: { type: "integer", minimum: 0 },
 					},
@@ -408,6 +422,7 @@ export const DefaultHandler = {
 					if (isColdStart && coldStartObj) coldStartObj.seed_prompt_url = seedPromptUrl;
 					ctxObj._guide = guideFor(task, {
 						coldStart: isColdStart,
+						projectCoach: ctxObj.project_coach,
 						seedPromptUrl,
 						compare: body.compare === true,
 					});
