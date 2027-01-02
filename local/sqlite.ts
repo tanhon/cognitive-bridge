@@ -7,6 +7,7 @@ import {
 	MAX_PENDING_REVIEWS,
 	REVIEW_TTL_MS,
 	VaultService,
+	type ContextObserver,
 	type ReviewStore,
 } from "../src/vault-service.ts";
 
@@ -104,19 +105,8 @@ export interface LocalVaultHandle {
 	close(): void;
 }
 
-export function openLocalVault(explicitPath?: string): LocalVaultHandle {
-	const dbPath = resolveDbPath(explicitPath);
-	if (dbPath !== ":memory:") {
-		mkdirSync(dirname(dbPath), { recursive: true });
-	}
-	const db = new DatabaseSync(dbPath);
-	db.exec("PRAGMA foreign_keys = ON;");
-	if (dbPath !== ":memory:") {
-		db.exec("PRAGMA journal_mode = WAL;");
-	}
-	db.exec("PRAGMA busy_timeout = 5000;");
-
-	const sql: SqlLike = {
+export function sqliteAdapter(db: DatabaseSync): SqlLike {
+	return {
 		exec(query: string, ...bindings: unknown[]): SqlCursor {
 			const stmt = db.prepare(query);
 			const params = bindings.map((v) => (v === undefined ? null : v)) as SQLInputValue[];
@@ -128,6 +118,24 @@ export function openLocalVault(explicitPath?: string): LocalVaultHandle {
 			};
 		},
 	};
+}
+
+export function openLocalVault(
+	explicitPath?: string,
+	observeContext?: ContextObserver,
+): LocalVaultHandle {
+	const dbPath = resolveDbPath(explicitPath);
+	if (dbPath !== ":memory:") {
+		mkdirSync(dirname(dbPath), { recursive: true });
+	}
+	const db = new DatabaseSync(dbPath);
+	db.exec("PRAGMA foreign_keys = ON;");
+	if (dbPath !== ":memory:") {
+		db.exec("PRAGMA journal_mode = WAL;");
+	}
+	db.exec("PRAGMA busy_timeout = 5000;");
+
+	const sql = sqliteAdapter(db);
 
 	let txDepth = 0;
 	const transactionSync = <T>(fn: () => T): T => {
@@ -152,7 +160,7 @@ export function openLocalVault(explicitPath?: string): LocalVaultHandle {
 	};
 
 	const reviewStore = new SqliteReviewStore(db);
-	const service = new VaultService({ sql, transactionSync, reviewStore });
+	const service = new VaultService({ sql, transactionSync, reviewStore, observeContext });
 
 	return {
 		dbPath,

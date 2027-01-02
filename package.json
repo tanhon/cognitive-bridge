@@ -13,8 +13,10 @@
 		"check": "cf workers types && vp check",
 		"format": "vp fmt",
 		"test": "vp test",
-		"test:local": "node --test local/local.test.mjs local/learning.test.mjs local/project.test.mjs",
+		"test:local": "node --test local/local.test.mjs local/learning.test.mjs local/project.test.mjs local/lite.test.mjs local/markdown.test.mjs",
+		"demo:coach": "node experiments/coach_matrix.mjs",
 		"demo:project": "node experiments/project_practice.mjs",
+		"demo:lite": "node experiments/lite_demo.mjs",
 		"demo:learning": "node experiments/learning_replay.mjs",
 		"demo:progress": "node experiments/learning_progress.mjs",
 		"typecheck": "cf workers types && vp check --no-fmt --no-lint"

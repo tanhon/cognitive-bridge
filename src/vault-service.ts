@@ -60,7 +60,14 @@ export class MemoryReviewStore implements ReviewStore {
 	}
 }
 
+export type ContextObserver = (
+	sql: SqlLike,
+	query: Record<string, unknown>,
+	result: Record<string, unknown>,
+) => void;
+
 export class VaultService implements VaultLike {
+	private readonly observeContext?: ContextObserver;
 	private readonly sql: SqlLike;
 	private readonly transactionSync: <T>(fn: () => T) => T;
 	private readonly reviewStore: ReviewStore;
@@ -69,8 +76,10 @@ export class VaultService implements VaultLike {
 		sql: SqlLike;
 		transactionSync: <T>(fn: () => T) => T;
 		reviewStore?: ReviewStore;
+		observeContext?: ContextObserver;
 		autoInit?: boolean;
 	}) {
+		this.observeContext = options.observeContext;
 		this.sql = options.sql;
 		this.transactionSync = options.transactionSync;
 		this.reviewStore = options.reviewStore ?? new MemoryReviewStore();
@@ -85,7 +94,13 @@ export class VaultService implements VaultLike {
 
 	context(payloadJson: string): string {
 		const data = JSON.parse(payloadJson) as Record<string, unknown>;
-		return JSON.stringify(this.transactionSync(() => contextOp(this.sql, data)));
+		return this.transactionSync(() => {
+			const result = contextOp(this.sql, data);
+			const body = JSON.stringify(result);
+			// Inspect the same snapshot as the query. Diagnostics cannot change the response.
+			this.observeContext?.(this.sql, data, result);
+			return body;
+		});
 	}
 
 	record(payloadJson: string): string {

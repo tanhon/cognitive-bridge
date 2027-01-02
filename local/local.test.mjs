@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { fixture, positives } from "../experiments/lite_cases.mjs";
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cbScript = resolve(rootDir, "skills", "cognitive-bridge", "scripts", "cb.mjs");
@@ -22,7 +23,7 @@ function makeTempDir() {
 	return mkdtempSync(join(tmpdir(), "cb-local-test-"));
 }
 
-test("CLI lifecycle: status, cold start context, record, route, export & import", () => {
+void test("CLI lifecycle: status, cold start context, record, route, export & import", () => {
 	const dir = makeTempDir();
 	try {
 		const db1 = join(dir, "nested", "knowledge.db");
@@ -90,6 +91,15 @@ test("CLI lifecycle: status, cold start context, record, route, export & import"
 		const ctx = JSON.parse(ctxRes.stdout);
 		assert.equal(ctx.preferences.length, 1);
 		assert.ok(ctx.facets.some((f) => f.id === targetId));
+		const compact = runCli(["context", "--db", db1, "--view", "lite", "--topic", "SQLite WAL"]);
+		assert.equal(compact.status, 0, compact.stderr);
+		const lite = JSON.parse(compact.stdout);
+		assert.equal(lite.topic_matches[0].id, targetId);
+		assert.match(lite._guide, /explain · lite/);
+		assert.deepEqual(
+			lite.preferences.map((p) => p.basis),
+			ctx.preferences.map((p) => p.basis),
+		);
 
 		const routeRes = runCli(
 			["route", "--db", db1],
@@ -121,7 +131,28 @@ test("CLI lifecycle: status, cold start context, record, route, export & import"
 	}
 });
 
-test("CLI persists review_token across separate processes for reclassify retry", () => {
+void test("CLI background audit is opt-in, private and separate from model input", () => {
+	const dir = makeTempDir();
+	try {
+		const db = join(dir, "audit.db");
+		const seed = runCli(["import", "--db", db], JSON.stringify(fixture()));
+		assert.equal(seed.status, 0, seed.stderr);
+		const args = ["context", "--db", db, "--project", "atlas", "--topic", positives[0].topic];
+		for (const view of ["brief", "lite"]) {
+			const base = runCli([...args, "--view", view]);
+			const audit = runCli([...args, "--view", view, "--audit"]);
+			assert.equal(audit.status, 0, audit.stderr);
+			assert.equal(audit.stdout, base.stdout);
+			assert.doesNotMatch(base.stderr, /recall/);
+			assert.match(audit.stderr, view === "lite" ? /already_returned/ : /review_only/);
+			assert.doesNotMatch(audit.stderr, /使用者|note-0|Atlas/i);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+void test("CLI persists review_token across separate processes for reclassify retry", () => {
 	const dir = makeTempDir();
 	try {
 		const db = join(dir, "reclassify.db");
@@ -163,10 +194,10 @@ test("CLI persists review_token across separate processes for reclassify retry",
 	}
 });
 
-test("Local stdio MCP serves initialize, tools/list, and tools/call against local SQLite", async () => {
+void test("Local stdio MCP serves initialize, tools/list, and tools/call against local SQLite", async () => {
 	const dir = makeTempDir();
 	const db = join(dir, "mcp.db");
-	const child = spawn(process.execPath, [cbScript, "mcp", "--db", db], {
+	const child = spawn(process.execPath, [cbScript, "mcp", "--db", db, "--view", "lite"], {
 		stdio: ["pipe", "pipe", "pipe"],
 	});
 
@@ -212,6 +243,8 @@ test("Local stdio MCP serves initialize, tools/list, and tools/call against loca
 			1,
 		);
 		assert.equal(init.result.serverInfo.name, "cognitive-bridge");
+		assert.equal(init.result.serverInfo.version, "0.8.0-dev.3");
+		assert.match(init.result.instructions, /日常用 lite/);
 		child.stdin.write(
 			`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
 		);
@@ -219,6 +252,9 @@ test("Local stdio MCP serves initialize, tools/list, and tools/call against loca
 		const tools = await rpc("tools/list", {}, 2);
 		const names = tools.result.tools.map((t) => t.name).sort();
 		assert.deepEqual(names, ["cognitive_context", "cognitive_record", "cognitive_route"]);
+		const inputs = (name) => tools.result.tools.find((t) => t.name === name).inputSchema.properties;
+		assert.ok(inputs("cognitive_context").view.enum.includes("lite"));
+		assert.equal(inputs("cognitive_route").expected_revision.type, "integer");
 
 		const rec = await rpc(
 			"tools/call",
@@ -243,12 +279,25 @@ test("Local stdio MCP serves initialize, tools/list, and tools/call against loca
 			"tools/call",
 			{
 				name: "cognitive_context",
-				arguments: { domain: "agent定制", topic: "stdio MCP" },
+				arguments: { view: "brief", domain: "agent定制", topic: "stdio MCP" },
 			},
 			4,
 		);
 		const ctxBody = JSON.parse(ctx.result.content[0].text);
 		assert.equal(ctxBody.facets.length, 1);
+		const lite = await rpc(
+			"tools/call",
+			{
+				name: "cognitive_context",
+				arguments: { domain: "agent定制", topic: "stdio MCP" },
+			},
+			40,
+		);
+		const body = JSON.parse(lite.result.content[0].text);
+		assert.equal(body.view, "lite");
+		assert.equal(body.topic_matches[0].id, recBody.target);
+		assert.equal(body.facets, undefined);
+		assert.match(lite.result.content[1].text, /explain · lite/);
 		const trial = await rpc(
 			"tools/call",
 			{
@@ -314,6 +363,23 @@ test("Local stdio MCP serves initialize, tools/list, and tools/call against loca
 			7,
 		);
 		assert.equal(plan.result.isError, undefined);
+		const revision = JSON.parse(plan.result.content[0].text).revision;
+		assert.equal(revision, 1);
+		const advanced = runCli(
+			["route", "--db", db],
+			JSON.stringify({ name: "联调", goal: "验证进度同步", expected_revision: revision }),
+		);
+		assert.equal(JSON.parse(advanced.stdout).revision, 2);
+		const stale = await rpc(
+			"tools/call",
+			{
+				name: "cognitive_route",
+				arguments: { name: "联调", goal: "旧端目标", expected_revision: revision },
+			},
+			41,
+		);
+		assert.equal(stale.result.isError, true);
+		assert.equal(JSON.parse(stale.result.content[0].text).status, "conflict");
 		const helped = await rpc(
 			"tools/call",
 			{

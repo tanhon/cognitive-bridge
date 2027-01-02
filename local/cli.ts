@@ -3,12 +3,17 @@ import process from "node:process";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import {
 	FULL_GUIDE_MARKDOWN,
+	type DefaultView,
 	guideFor,
 	normalizeTask,
 	SEED_PROMPT_TEMPLATE,
 } from "../src/guide.ts";
 import { createCognitiveServer } from "../src/mcp-server.ts";
 import { openLocalVault } from "./sqlite.ts";
+import { observeRecall } from "./audit.ts";
+import { openMarkdown, type Markdown } from "./markdown.ts";
+import { notesServer } from "./markdown-server.ts";
+import { exportJournal } from "./journal.ts";
 
 const HELP_TEXT = `Cognitive Bridge 本地 CLI 与 stdio MCP
 
@@ -17,6 +22,8 @@ const HELP_TEXT = `Cognitive Bridge 本地 CLI 与 stdio MCP
 
 命令:
   context     读取个人认知上下文与本轮任务指南
+  markdown    只查本地 Markdown，不打开 SQLite。用 --ref 读取一节
+  journal     从 --db 或 --file 指定的 JSON 快照生成私人 .md，用 --project 选范围
   record      写入或撤回认知证据 / 导入确认后的 seed
   route       读取、创建或推进学习路线
   status      查看本地数据库路径与记录统计
@@ -24,20 +31,25 @@ const HELP_TEXT = `Cognitive Bridge 本地 CLI 与 stdio MCP
   import      从 JSON 备份导入数据（通过 --file <file> 或 stdin）
   seed-prompt 输出冷启动认知基线脱敏导出提示词
   guide       输出完整使用指南 Markdown
-  mcp         启动本地 stdio MCP Server（零服务器，读写本机 SQLite）
+  mcp         启动本地 stdio MCP Server，可用 --view lite 切换此连接的默认视图
 
 通用选项:
   --db <path>      指定 SQLite 路径（默认 ~/.cognitive-bridge/knowledge.db 或环境变量 COGNITIVE_BRIDGE_DB）
   --json <string>  直接传入 JSON 参数对象
   --file <path>    从 JSON 文件读取参数对象
+  --audit          context / mcp 在 stderr 检查项目背景漏召回，不输出正文
+  --memory-index <path.md>  私人 Markdown 索引。支持 markdown、context 和 mcp
+  --markdown-only  只启动只读笔记 MCP，不打开 SQLite
   -h, --help       显示帮助
 
 context 快捷参数（可替代或覆盖 JSON 字段）:
   --topic <text>   --task <explain|decision|checkpoint|quiz|practice|review>  --compare
   --ability <recognize|recall|explain|express|apply|diagnose|transfer|boundary|design|trace|implement|verify>
   --turn <start|hint|feedback|solution>  --given-level <0..3>
+  --need <reasoning|foundation|fact|implementation|stalled> --branch <main|blocking|optional>
+  --pace <fast|normal|deep> --remaining-turns <0..1000>   项目带练建议
   --goal <reference|lookup|independent|retain|transfer>
-  --domain <name>  --project <name>  --view <brief|full>
+  --domain <name>  --project <name>  --view <brief|lite|full>
   --find <text>    --detail <id>     --route <name>
   --catalog        --terms <a,b,c>   --no-guide
 `;
@@ -63,7 +75,13 @@ function parseArgs(argv: string[]): ParsedArgs {
 				continue;
 			}
 			const key = arg.slice(2);
-			if (key === "catalog" || key === "no-guide" || key === "compare") {
+			if (
+				key === "catalog" ||
+				key === "no-guide" ||
+				key === "compare" ||
+				key === "audit" ||
+				key === "markdown-only"
+			) {
 				flags[key] = true;
 				continue;
 			}
@@ -137,6 +155,20 @@ function applyContextFlags(
 			throw new Error("--given-level 应为 0..3");
 		out.given_level = Number(flags["given-level"]);
 	}
+	if (["pace", "branch", "need", "remaining-turns"].some((k) => flags[k] !== undefined)) {
+		const teaching = out.teaching ?? {};
+		if (typeof teaching !== "object" || Array.isArray(teaching))
+			throw new Error("teaching needs an object");
+		const next: Record<string, unknown> = { ...teaching };
+		for (const k of ["pace", "branch", "need"]) if (flags[k] !== undefined) next[k] = flags[k];
+		if (flags["remaining-turns"] !== undefined) {
+			const n = flags["remaining-turns"];
+			if (typeof n !== "string" || !/^\d+$/.test(n))
+				throw new Error("--remaining-turns 应为非负整数");
+			next.remaining_turns = Number(n);
+		}
+		out.teaching = next;
+	}
 	if (typeof flags.detail === "string") {
 		const id = Number(flags.detail);
 		if (!Number.isInteger(id) || id < 0) throw new Error("--detail 必须是非负整数");
@@ -154,10 +186,21 @@ function applyContextFlags(
 	return out;
 }
 
-async function runMcp(dbPath?: string): Promise<void> {
-	const vault = openLocalVault(dbPath);
-	const server = createCognitiveServer(() => vault.service);
+async function runMcp(
+	dbPath: string | undefined,
+	audit: boolean,
+	view: DefaultView,
+	notes: Markdown | undefined,
+	only: boolean,
+): Promise<void> {
 	const transport = new StdioServerTransport();
+	if (only && notes) {
+		await notesServer(notes).connect(transport);
+		return;
+	}
+	const vault = openLocalVault(dbPath, audit ? observeRecall : undefined);
+	const server = createCognitiveServer(() => vault.service, undefined, view, notes?.attach);
+	if (notes) notesServer(notes, server);
 	const shutdown = () => {
 		try {
 			vault.close();
@@ -193,12 +236,50 @@ async function main(): Promise<void> {
 	}
 
 	const dbPath = typeof flags.db === "string" ? flags.db : undefined;
+	if (flags["markdown-only"] !== undefined && flags["markdown-only"] !== true)
+		throw new Error("--markdown-only 不带值");
+	if (flags["markdown-only"] && command !== "mcp")
+		throw new Error("纯笔记查询请使用 markdown 命令");
+	if (command === "journal") {
+		if (
+			typeof flags.out !== "string" ||
+			(flags.project !== undefined && typeof flags.project !== "string") ||
+			(flags.db !== undefined && !dbPath) ||
+			(flags.file !== undefined &&
+				(typeof flags.file !== "string" || !flags.file.trim() || flags.db !== undefined)) ||
+			flags.json ||
+			flags["memory-index"]
+		)
+			throw new Error("用 journal --out <私人文件.md>，可选 --project。--db 和 --file 只能用一个");
+		const status = exportJournal(dbPath, flags.out, flags.project, flags.file);
+		process.stdout.write(JSON.stringify({ status }) + "\n");
+		return;
+	}
+	const index = flags["memory-index"];
+	if (
+		(command === "markdown" || flags["markdown-only"] || index !== undefined) &&
+		(typeof index !== "string" || !index.trim())
+	) {
+		throw new Error("需用 --memory-index 指定私人索引文件");
+	}
+	const notes = typeof index === "string" ? openMarkdown(index) : undefined;
+	if (command === "markdown" && notes) {
+		const data = applyContextFlags(await readJsonPayload(flags, true), flags);
+		if (flags.ref !== undefined) data.ref = flags.ref;
+		process.stdout.write(JSON.stringify(notes.read(data)) + "\n");
+		return;
+	}
 	if (command === "mcp") {
-		await runMcp(dbPath);
+		const view = flags.view ?? "brief";
+		if (view !== "brief" && view !== "lite") throw new Error("mcp --view 仅支持 brief 或 lite");
+		await runMcp(dbPath, flags.audit === true, view, notes, flags["markdown-only"] === true);
 		return;
 	}
 
-	const vault = openLocalVault(dbPath);
+	const vault = openLocalVault(
+		dbPath,
+		command === "context" && flags.audit === true ? observeRecall : undefined,
+	);
 	try {
 		if (command === "status") {
 			process.stdout.write(`${JSON.stringify(vault.stats(), null, 2)}\n`);
@@ -211,9 +292,13 @@ async function main(): Promise<void> {
 				string,
 				unknown
 			>;
-			const coldStart = Boolean((ctxObj.cold_start as Record<string, unknown> | undefined)?.empty);
+			notes?.attach(payload, ctxObj);
+			const coldStart =
+				Boolean((ctxObj.cold_start as Record<string, unknown> | undefined)?.empty) &&
+				!(ctxObj.markdown as { cards: unknown[] } | undefined)?.cards.length;
 			if (flags["no-guide"] !== true) {
 				ctxObj._guide = guideFor(task, {
+					lite: ctxObj.view === "lite",
 					coldStart,
 					projectCoach: ctxObj.project_coach,
 					compare: payload.compare === true,

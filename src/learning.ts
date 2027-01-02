@@ -20,7 +20,28 @@ export const goalSchema = z.enum(["reference", "lookup", "independent", "retain"
 export const exposureSchema = z.enum(["unseen", "hinted", "shown", "unknown"]);
 
 // One observed action, not an overall rating. exposure stays at the event root on the wire.
+// Conditions describe the learner's opportunity. A tutoring prompt alone is not a hint.
+export const conditionsSchema = z.strictObject({
+	decomposition: z
+		.enum(["self", "shared", "provided"])
+		.optional()
+		.describe("问题由本人拆解、共同拆解或已拆成子问题。只按观察填写。"),
+	materials: z
+		.enum(["closed", "lookup", "answer"])
+		.optional()
+		.describe("本次未查阅、查资料或见过本题解法。见解法同步填 exposure=shown 或 after=shown。"),
+	protocol: z
+		.enum(["guided", "ordinary"])
+		.optional()
+		.describe("明确的教学提示词或常规对话。未知省略，不据此推断实际帮助。"),
+});
 export const attemptSchema = z.strictObject({
+	conditions: conditionsSchema.optional(),
+	note_ref: z
+		.string()
+		.regex(/^[a-f0-9]{16}$/)
+		.optional()
+		.describe("关联的私人笔记片段编号，仅作线索，不传路径。"),
 	ability: abilitySchema.describe("本次实际观察的动作。解释、实操、诊断、识别适用边界分开记。"),
 	first: z
 		.enum(["pass", "stuck", "wrong", "unknown"])
@@ -70,6 +91,25 @@ function direct(a: Attempt) {
 	return a.source === "reasoning" || a.source === "operation";
 }
 
+// A separately solved subproblem is valuable, but cannot establish end-to-end autonomy.
+export function limited(a: Attempt | null) {
+	const c = a?.conditions;
+	return (
+		c?.decomposition === "provided" || c?.decomposition === "shared" || c?.materials === "lookup"
+	);
+}
+export function scopedPass(row: EventRow) {
+	return row.mode === "solo" && limited(readAttempt(row));
+}
+function sameConditions(a: Attempt | null, b: Attempt | null) {
+	const left = a?.conditions,
+		right = b?.conditions;
+	return (
+		left?.decomposition === right?.decomposition &&
+		left?.materials === right?.materials &&
+		left?.protocol === right?.protocol
+	);
+}
 function independent(a: Attempt) {
 	return (
 		direct(a) &&
@@ -95,6 +135,9 @@ export function encodeAttempt(raw: unknown, exposure: unknown, facts: Facts): st
 		)
 			throw new Error("hint_level conflicts with exposure, transfer or after");
 	}
+	if (a.conditions?.materials === "answer" && a.exposure !== "shown" && a.after !== "shown")
+		throw new Error("answer materials require shown exposure or after");
+	if (a.conditions && !Object.keys(a.conditions).length) throw new Error("omit empty conditions");
 	if (a.author && a.source !== "result") throw new Error("author only applies to result");
 	if (!scenario || !["self", "ai", "solo", "gap", "hint", "echo"].includes(mode)) {
 		throw new Error("attempt needs a facet and a scenario");
@@ -125,7 +168,7 @@ export function encodeAttempt(raw: unknown, exposure: unknown, facts: Facts): st
 		throw new Error("echo needs shown answer");
 	if (mode === "ai" && signal === "used" && (!direct(a) || a.first !== "pass"))
 		throw new Error("used needs an observed pass");
-	if (a.transfer === "spontaneous" && !independent(a))
+	if (a.transfer === "spontaneous" && (!independent(a) || limited(a)))
 		throw new Error("spontaneous transfer needs independent evidence");
 	return JSON.stringify(a);
 }
@@ -153,11 +196,12 @@ function observation(a: Attempt) {
 	if (a.after === "self_corrected") return "self_corrected";
 	if (a.first === "wrong") return "rule_error";
 	if (a.first === "stuck") return "recall_blocked";
-	return independent(a) ? "independent" : "unknown";
+	return independent(a) ? (limited(a) ? "scoped_pass" : "independent") : "unknown";
 }
 
 function calibration(a: Attempt) {
 	if (
+		limited(a) ||
 		!a.prediction ||
 		!a.comparable ||
 		!a.fresh ||
@@ -190,6 +234,8 @@ function snapshot(row?: EventRow) {
 		at: row.at,
 		scenario: row.scenario,
 		source: a?.source,
+		conditions: a?.conditions,
+		note_ref: a?.note_ref,
 		hint_level: a?.hint_level,
 		author: a?.author,
 		first: a?.first,
@@ -225,10 +271,17 @@ function comparison(
 	const firstSolo =
 		helpedAt < 0
 			? undefined
-			: series.slice(helpedAt + 1).find((r) => r.mode === "solo" && readAttempt(r)?.comparable);
+			: series
+					.slice(helpedAt + 1)
+					.find((r) => r.mode === "solo" && !scopedPass(r) && readAttempt(r)?.comparable);
 	return {
 		latest_recorded: snapshot(typed),
 		previous_recorded: snapshot(prior.at(-1)),
+		prior_independent: snapshot(prior.findLast((r) => r.mode === "solo" && !scopedPass(r))),
+		conditions_changed:
+			prior.length && !sameConditions(readAttempt(typed), readAttempt(prior.at(-1)!))
+				? true
+				: undefined,
 		unclassified_since: interrupted ? contact?.event : undefined,
 		last_help: series[helpedAt]?.event ?? null,
 		first_independent_after_help: firstSolo?.event ?? null,
@@ -277,7 +330,13 @@ export function learningView(rows: EventRow[], focus: Focus, hasGap: boolean, hi
 		recentHelp &&
 		time(latest.at) - time(recentHelp.at) >= RETEST_MS
 	);
-	const delayed = !!(spaced && previous?.mode === "solo" && recentHelp === previous);
+	const delayed = !!(
+		spaced &&
+		previous?.mode === "solo" &&
+		!scopedPass(previous) &&
+		sameConditions(a, readAttempt(previous)) &&
+		recentHelp === previous
+	);
 	const transfer =
 		pass && a.transfer === "spontaneous" && !prior.some((r) => r.scenario === latest.scenario);
 	const afterHelp =
@@ -296,6 +355,7 @@ export function learningView(rows: EventRow[], focus: Focus, hasGap: boolean, hi
 		if (goal === "reference") return "answer_only";
 		if (goal === "lookup") return "show_how_to_verify";
 		if (focus.task === "review") return "feedback_only";
+		if (state === "scoped_pass") return "widen_task";
 		if (state === "self_corrected") return "recheck_later";
 		if (state === "rule_error" || (hasGap && (pass || latest?.mode === "gap")))
 			return "contrast_conditions";
@@ -316,6 +376,8 @@ export function learningView(rows: EventRow[], focus: Focus, hasGap: boolean, hi
 		latest: latest?.event ?? null,
 		at: latest?.at ?? null,
 		state,
+		conditions: a?.conditions,
+		note_ref: a?.note_ref,
 		author: a?.author,
 		first: focus.project ? a?.first : undefined,
 		hint_level: a?.hint_level,

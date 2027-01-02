@@ -281,10 +281,10 @@ function main() {
 	];
 	const singleLatencies = probeTexts.map((p) => Number(runCfEmbedBatch([p]).ms.toFixed(0)));
 
-	for (const [label, pool] of [
+	for (const [label, pool] of /** @type {const} */ ([
 		["N=20 (当前小库)", targets20],
 		["N=120 (成长中规模库)", targets120],
-	]) {
+	])) {
 		console.log(`\n==================== ${label} ====================`);
 		const rows = [
 			evalMethod("M1 词法(label+example)", (q) => lexicalSearch(pool, q.query, false)),
@@ -305,7 +305,7 @@ function main() {
 				hybridSearch(pool, txtPrinciple, q.query, cache[q.query], cache, 0.58),
 			),
 		];
-		console.table(rows.map(({ details, ...summary }) => summary));
+		console.table(rows.map(({ details: _details, ...summary }) => summary));
 
 		if (label.startsWith("N=120")) {
 			console.log(

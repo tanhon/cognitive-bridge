@@ -1,5 +1,5 @@
 import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
-import { DefaultHandler, timingSafeEqual, type AuthEnv } from "./auth.ts";
+import { DefaultHandler, timingSafeEqual } from "./auth.ts";
 import { mcpHandler, type AppEnv } from "./mcp.ts";
 
 export { KnowledgeVault } from "./vault.ts";

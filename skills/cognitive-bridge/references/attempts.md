@@ -62,3 +62,32 @@
 按 ability 查询 detail_state.learning。at 是最后一次相关证据的时间。历史成功保留，historical_only=true 或 next=refresh_key_step 时，简短接回关键一步，当前是否能做仍待观察。24 小时只用于试验里划分间隔，不是遗忘判定。
 
 先卡住就给一个线索，提示后做对下次少给一步，独立成功后让用户先做判断，AI 只核对。用错规则就对照两个条件只差一处的场景。只有观察到真实表现才继续更新。用户要求直接给答案时照办，禁止把 AI 给出的答案再计作独立表现。
+
+## 一步答对可以说明什么
+
+老师指定了要分析的两个读写动作，学员自行构造了新例的交错顺序。只要没有泄露这一步的关键答案，允许单独记录该步的无提示成功。
+
+```json
+{
+	"event": "demo/step",
+	"project": "示例",
+	"domain": "后端",
+	"target": { "new": "条件检查" },
+	"scenario": "两个请求竞争",
+	"mode": "solo",
+	"basis": "老师已选好读写动作，学员自行给出交错顺序。",
+	"exposure": "unseen",
+	"attempt": {
+		"ability": "boundary",
+		"first": "pass",
+		"fresh": true,
+		"source": "reasoning",
+		"hint_level": 0,
+		"conditions": { "decomposition": "provided", "protocol": "guided" }
+	}
+}
+```
+
+查询结果为 `scoped_pass`。若老师给出了交错顺序的关键步骤，应改用 `hint` 和实际的曝光条件。若看过本题完整解法，标明 `materials=answer` 和 `exposure=shown` 或 `after=shown`。仅仅在开头要求循序渐进不会增加提示等级。
+
+`comparison.prior_independent` 是较早的整项独立证据。前后条件变化会显示 `conditions_changed`，不能直接解释为水平提升或下降。旧档案缺字段时不补猜。

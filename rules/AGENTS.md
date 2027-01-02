@@ -1,6 +1,7 @@
 # Cognitive Bridge 自动路由
 
-- **项目带练**：项目导读、推理、口述和实操都传 project。只有本人操作且观察结果才写 work。明确要求独立讲解、修改或验证的带练，以及约定后的“继续”，用 task=practice、route 或 topic + ability。按 project_coach 一次留一步给用户。首尝 turn=start，求助 turn=hint 带 given_level，答后 turn=feedback 校准并停，明确要全解用 turn=solution。记录实际 hint_level。一般导读、整理文档、只问进步不追加练习。
+- **项目带练**。项目查询和记录带 project。已同意带练的续学用 task=practice，单一路线可直接接续，进度不自动推进。参考 project_coach，根据教学目标选择帮助。teaching.need 可分 reasoning、fact、foundation、implementation、stalled。陌生约定直答，连续卡住或无法组织代码时换例示范，能推导的留白。支线简答后回主线。答后仅反馈，明确索要完整方案直接给。日常记录成功后静默。
+- 记录首答与实际提示。attempt.conditions 分清拆题者、查阅条件和教学提示词。scoped_pass 只说明所给条件下的表现，related_steps 只用于衔接。仅本人实操且有观察结果时写 work。笔记与教学建议不作能力证明。
 
 - 只问“我过关了吗、和上次相比呢、可以停了吗”时用 task=review 和具体 ability，答后停止。需要对照又明确要求继续练时用 practice 并传 compare=true。先按记录顺序核对，未记录的本轮回答另看。首次脱离提示、间隔后再次完成、自发迁移分别判断。
 

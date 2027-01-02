@@ -1,4 +1,4 @@
-import { learningView, readAttempt, type Focus } from "./learning.ts";
+import { learningView, readAttempt, scopedPass, type Focus } from "./learning.ts";
 
 export type SqlRow = Record<string, unknown>;
 
@@ -44,6 +44,7 @@ export type UseAs =
 	| "none";
 
 export interface SupportEventRef {
+	conditions?: NonNullable<ReturnType<typeof readAttempt>>["conditions"];
 	event: string;
 	mode: Mode;
 	signal: Signal | null;
@@ -92,6 +93,7 @@ export interface GapEvidence {
 export interface TargetSummary {
 	learning: ReturnType<typeof learningView>;
 	solo: number;
+	scoped_passes?: number;
 	hands_on: number;
 	last_solo: { recorded_at: string; scenario: string; hands_on: boolean } | null;
 	scenarios: string[];
@@ -237,15 +239,18 @@ export function initializeSchema(sql: SqlLike): void {
 		goal TEXT NOT NULL DEFAULT '',
 		steps TEXT NOT NULL,
 		current INTEGER NOT NULL REFERENCES targets(id),
-		training TEXT
+		training TEXT,
+		revision INTEGER NOT NULL DEFAULT 1
 	)`);
-	if (
-		!sql
+	const routeCols = new Set(
+		sql
 			.exec("PRAGMA table_info(routes)")
 			.toArray()
-			.some((c) => c.name === "training")
-	)
-		sql.exec("ALTER TABLE routes ADD COLUMN training TEXT");
+			.map((c) => c.name),
+	);
+	if (!routeCols.has("training")) sql.exec("ALTER TABLE routes ADD COLUMN training TEXT");
+	if (!routeCols.has("revision"))
+		sql.exec("ALTER TABLE routes ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
 }
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
@@ -278,8 +283,8 @@ export function integer(value: unknown): number {
 }
 
 export function similarityRatio(aStr: string, bStr: string): number {
-	const a = [...aStr];
-	const b = [...bStr];
+	const a = Array.from(aStr);
+	const b = Array.from(bStr);
 	const total = a.length + b.length;
 	if (total === 0) return 1;
 	const matchCount = (aLo: number, aHi: number, bLo: number, bHi: number): number => {
@@ -465,6 +470,7 @@ function toSupportRef(r: EventRow | null): SupportEventRef | null {
 	return {
 		event: r.event,
 		mode: r.mode,
+		conditions: readAttempt(r)?.conditions,
 		signal: r.signal,
 		scenario: r.scenario,
 		basis: r.basis,
@@ -474,6 +480,7 @@ function toSupportRef(r: EventRow | null): SupportEventRef | null {
 }
 
 function principlePriority(r: EventRow): number {
+	if (scopedPass(r)) return 1;
 	if (r.mode === "solo") return 4;
 	if (r.mode === "ai" && r.signal === "used") return 3;
 	if (r.mode === "self") return 2;
@@ -497,6 +504,7 @@ export function summarize(history: EventRow[], focus: Focus = {}): TargetSummary
 		{ ability: string; scenario: string; project: string; worked: boolean; row: EventRow }
 	>();
 	let solo = 0;
+	let scoped = 0;
 	let handsOn = 0;
 	let last: TargetSummary["last_solo"] = null;
 	let lastSoloRow: EventRow | null = null;
@@ -525,6 +533,10 @@ export function summarize(history: EventRow[], focus: Focus = {}): TargetSummary
 		if (r.mode === "gap") {
 			lastGapRow = r;
 			pending.set(pKey, { ability, scenario: r.scenario, project: r.project, worked, row: r });
+		} else if (scopedPass(r)) {
+			scoped += 1;
+			// Keep the local success visible without clearing an outstanding whole-task gap.
+			lastUsedRow = r;
 		} else if (r.mode === "solo") {
 			solo += 1;
 			if (worked) handsOn += 1;
@@ -632,6 +644,7 @@ export function summarize(history: EventRow[], focus: Focus = {}): TargetSummary
 	return {
 		learning,
 		solo,
+		scoped_passes: scoped || undefined,
 		hands_on: handsOn,
 		last_solo: last,
 		scenarios: [...scenarios].sort(),

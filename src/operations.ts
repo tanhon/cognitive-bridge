@@ -84,6 +84,8 @@ export function recordOne(
 ): Record<string, unknown> {
 	if (!isRecord(data)) throw new Error("each event needs an object");
 	const idxLoc = formatLoc(ctx.index);
+	if ("conditions" in data || "note_ref" in data)
+		throw new Error("conditions 和 note_ref 必须放在 attempt 内，不能作为顶层字段。");
 	if ("events" in data || "seed" in data || "review" in data) {
 		throw new Error(`MIXED_EVENT_SHAPE${idxLoc}：事件项内不能嵌套 events、seed 或 review`);
 	}
@@ -605,7 +607,12 @@ export function recordInput(sql: SqlLike, data: Record<string, unknown>): Record
 	return recordWithReview(sql, data).response;
 }
 
-export function showRoute(sql: SqlLike, name: string, focus: Focus = {}): Record<string, unknown> {
+export function showRoute(
+	sql: SqlLike,
+	name: string,
+	focus: Focus = {},
+	includeRevision = false,
+): Record<string, unknown> {
 	const row = sql.exec("SELECT * FROM routes WHERE name=?", name).toArray()[0];
 	if (!row) throw new Error("unknown route");
 	const stepIds = JSON.parse(String(row.steps)) as number[];
@@ -647,9 +654,11 @@ export function showRoute(sql: SqlLike, name: string, focus: Focus = {}): Record
 	});
 	return {
 		name: row.name,
+		...(includeRevision ? { revision: row.revision } : {}),
 		domain: row.domain,
 		goal: row.goal,
 		project: training?.project,
+		pace: training?.pace,
 		unit,
 		next_unit: training?.units[stepIndex + 1],
 		current: Number(row.current),
@@ -659,6 +668,21 @@ export function showRoute(sql: SqlLike, name: string, focus: Focus = {}): Record
 
 export function routeOp(sql: SqlLike, data: Record<string, unknown>): Record<string, unknown> {
 	const name = field(data, "name");
+	// VaultService runs the check and write in a single transaction (BEGIN IMMEDIATE
+	// locally). Check before resolveTarget so a losing writer leaves no new targets.
+	if ("expected_revision" in data) {
+		const expected = integer(data.expected_revision);
+		const row = sql.exec("SELECT revision,current FROM routes WHERE name=?", name).toArray()[0];
+		const revision = row?.revision ?? 0;
+		if (expected !== revision)
+			return {
+				status: "conflict",
+				name,
+				revision,
+				current: row?.current ?? null,
+				instruction: "进度已变化。先按名称重读路线，核对后再决定是否推进。",
+			};
+	}
 	if ("steps" in data) {
 		const domain = folded(field(data, "domain"));
 		if (!Array.isArray(data.steps) || data.steps.length === 0)
@@ -681,7 +705,10 @@ export function routeOp(sql: SqlLike, data: Record<string, unknown>): Record<str
 		}
 		sql.exec(
 			`INSERT INTO routes(name,domain,goal,steps,current,training) VALUES(?,?,?,?,?,?)
-			 ON CONFLICT(name) DO UPDATE SET domain=excluded.domain,goal=excluded.goal,steps=excluded.steps,current=excluded.current,training=excluded.training`,
+			 ON CONFLICT(name) DO UPDATE SET domain=excluded.domain,goal=excluded.goal,steps=excluded.steps,
+			 current=excluded.current,training=excluded.training,revision=routes.revision+1
+			 WHERE routes.domain IS NOT excluded.domain OR routes.goal IS NOT excluded.goal OR routes.steps IS NOT excluded.steps
+			 OR routes.current IS NOT excluded.current OR routes.training IS NOT excluded.training`,
 			name,
 			domain,
 			field(data, "goal", true),
@@ -690,19 +717,33 @@ export function routeOp(sql: SqlLike, data: Record<string, unknown>): Record<str
 			training ? JSON.stringify(training) : null,
 		);
 	} else if ("current" in data || "goal" in data || "training" in data) {
-		const plan = showRoute(sql, name);
+		const plan = sql
+			.exec("SELECT steps,current,goal,training FROM routes WHERE name=?", name)
+			.toArray()[0];
+		if (!plan) throw new Error("unknown route");
 		const current = integer(data.current ?? plan.current);
-		const stepIds = (plan.steps as Array<{ id: number }>).map((s) => s.id);
+		const stepIds = JSON.parse(String(plan.steps)) as number[];
 		if (!stepIds.includes(current)) throw new Error("current must be a route step");
+		let encoded = plan.training;
 		if ("training" in data) {
 			const training = parseTraining(data.training, stepIds.length);
 			if (!training) throw new Error("training required");
-			sql.exec("UPDATE routes SET training=? WHERE name=?", JSON.stringify(training), name);
+			encoded = JSON.stringify(training);
 		}
 		const goal = "goal" in data ? field(data, "goal", true) : String(plan.goal);
-		sql.exec("UPDATE routes SET current=?,goal=? WHERE name=?", current, goal, name);
+		sql.exec(
+			`UPDATE routes SET current=?,goal=?,training=?,revision=revision+1
+			 WHERE name=? AND (current IS NOT ? OR goal IS NOT ? OR training IS NOT ?)`,
+			current,
+			goal,
+			encoded,
+			name,
+			current,
+			goal,
+			encoded,
+		);
 	}
-	return showRoute(sql, name);
+	return showRoute(sql, name, {}, true);
 }
 
 export { BRIEF_FACETS, BRIEF_GLOSS, BRIEF_MATCHES, BRIEF_PROJECT_GAPS, BRIEF_FACET_GAPS };

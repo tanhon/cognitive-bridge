@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { turnSchema, givenSchema, trainingSchema } from "./project.ts";
+import { turnSchema, givenSchema, trainingSchema, teachingSchema } from "./project.ts";
 import { abilitySchema, goalSchema, attemptSchema } from "./learning.ts";
 import { AuthorizationError, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { exports as workerExports } from "cloudflare:workers";
@@ -13,6 +13,8 @@ import {
 	RECORD_DESCRIPTION,
 	SEED_PROMPT_TEMPLATE,
 	TASK_DESCRIPTION,
+	VIEWS,
+	viewDescription,
 } from "./guide.ts";
 import type { AppEnv } from "./mcp.ts";
 
@@ -90,6 +92,7 @@ function openApiSpec(origin: string) {
 							enum: turnSchema.options,
 							description: "项目带练时的本轮动作，默认 start。",
 						},
+						teaching: z.toJSONSchema(teachingSchema, { target: "draft-2020-12" }),
 						given_level: z.toJSONSchema(givenSchema, { target: "draft-2020-12" }),
 						compare: { type: "boolean", description: "对照同一能力最近两次表现，review 自动开启" },
 						goal: { type: "string", enum: goalSchema.options },
@@ -104,7 +107,7 @@ function openApiSpec(origin: string) {
 						},
 						domain: { type: "string", description: "领域名，优先复用 known_domains" },
 						project: { type: "string", description: PROJECT_DESCRIPTION },
-						view: { type: "string", enum: ["brief", "full"], description: "日常推荐 brief" },
+						view: { type: "string", enum: VIEWS, description: viewDescription() },
 						catalog: { type: "boolean", description: "跨域查看 anchors 与分级 familiar" },
 						find: { type: "string", description: "忘词或找旧例短线索" },
 						detail: { type: "integer", minimum: 0, description: "按目标 ID 查看近期事件" },
@@ -263,6 +266,11 @@ function openApiSpec(origin: string) {
 						training: z.toJSONSchema(trainingSchema, { target: "draft-2020-12" }),
 						steps: { type: "array", items: {} },
 						current: { type: "integer", minimum: 0 },
+						expected_revision: {
+							type: "integer",
+							minimum: 0,
+							description: "更新用最近读取的 revision，仅新建用 0。冲突时重读。",
+						},
 					},
 					additionalProperties: true,
 				},
@@ -311,7 +319,10 @@ function openApiSpec(origin: string) {
 							"application/json": { schema: { $ref: "#/components/schemas/RouteRequest" } },
 						},
 					},
-					responses: { "200": { description: "路线与各步状态" } },
+					responses: {
+						"200": { description: "路线、revision 与各步状态" },
+						"409": { description: "进度冲突，未写入，请重读路线" },
+					},
 				},
 			},
 		},
@@ -369,13 +380,17 @@ export const DefaultHandler = {
 			}
 			if (request.method === "POST") {
 				const form = await request.formData();
-				const handle = String(form.get("handle") ?? "");
-				const decision = String(form.get("decision") ?? "");
+				const value = (key: string) => {
+					const item = form.get(key);
+					return typeof item === "string" ? item : "";
+				};
+				const handle = value("handle");
+				const decision = value("decision");
 				if (decision !== "approve") {
 					const denied = await oauth.denyConsent(request, handle);
 					return new Response(null, { status: 302, headers: denied.headers });
 				}
-				const password = String(form.get("password") ?? "");
+				const password = value("password");
 				if (!env.ADMIN_PASSWORD || !(await timingSafeEqual(password, env.ADMIN_PASSWORD))) {
 					return new Response("口令错误，请返回重新发起授权。", {
 						status: 403,
@@ -421,6 +436,7 @@ export const DefaultHandler = {
 					const seedPromptUrl = `${url.origin}/seed-prompt`;
 					if (isColdStart && coldStartObj) coldStartObj.seed_prompt_url = seedPromptUrl;
 					ctxObj._guide = guideFor(task, {
+						lite: ctxObj.view === "lite",
 						coldStart: isColdStart,
 						projectCoach: ctxObj.project_coach,
 						seedPromptUrl,
@@ -436,8 +452,13 @@ export const DefaultHandler = {
 						status: parsed.status === "reclassify" ? 409 : 200,
 					});
 				}
-				if (url.pathname === "/api/route")
-					return new Response(await vault.route(payload), { headers: jsonHeaders });
+				if (url.pathname === "/api/route") {
+					const raw = await vault.route(payload);
+					return new Response(raw, {
+						headers: jsonHeaders,
+						status: JSON.parse(raw).status === "conflict" ? 409 : 200,
+					});
+				}
 				if (url.pathname === "/api/import")
 					return new Response(await vault.importData(payload), { headers: jsonHeaders });
 				return Response.json({ error: "not found" }, { status: 404 });

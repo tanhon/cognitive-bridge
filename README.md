@@ -3,13 +3,19 @@
 记录你在对话里怎么理解一个知识点，让 AI 从你已经想通的地方接着讲，必要时用你熟悉的旧经验解释新概念。
 
 > [!WARNING]
-> 项目仍在持续测试和迭代中，本次试验版为 `v0.7.0`。不同模型和客户端对规则的执行程度不一致，实际效果未必完全符合预期，欢迎试用并在 Issue 里反馈问题。
+> 本分支为 `v0.8.0-dev.3`。查看 [新版设计、接续与实验](docs/adaptive-coaching.md)。日常查询沿用 `brief`。可选 [Markdown 个人笔记与项目交接](docs/markdown-memory.md) 或 [轻量查询、遗漏检查和多端进度校验](docs/lite-recall.md)。
 
 数据默认存在本机 SQLite 里，只需要 Node.js >= 22.18，不用搭服务器。如果想在手机、网页和电脑之间共用同一份记录，也可以部署到你自己的 Cloudflare 账号。
 
 [为什么做这个Skills](#为什么做这个Skills) · [用起来是什么样](#用起来是什么样) · [快速开始](#快速开始) · [工作原理](#它如何判断旧记录该怎么用)
 
 ---
+
+## 一段学习经历如何影响下次对话
+
+如果老师把问题拆成三步，你独立推导出了最后一步，这份表现值得保留。下次带练可以给你一个小需求，让你自己选择切入点。你如果只想查某个 API，直接看约定就够了。遇到陌生概念或几次卡在同一个地方，可以先看一个不同的小例子。
+
+本地 Markdown 保存个人思路和项目交接，SQLite 留下可核实的作答、当时的帮助与后续变化。模型结合这些材料决定怎样帮你。你可以用 `npm run demo:coach` 查看三个虚构案例，实验不会打开个人数据库。
 
 ## 为什么做这个Skills
 
@@ -180,6 +186,27 @@ flowchart LR
 </details>
 
 ---
+
+## 用 Markdown 接续个人学习和项目工作
+
+在私人索引里链接个人笔记和仓库现有的交接页。问“继续”时分别显示个人接续和团队交接。问具体问题时只返回相关小节，长段落可以再展开。下列两条命令只读仓库里的示例，不会打开 SQLite。
+
+```bash
+node skills/cognitive-bridge/scripts/cb.mjs markdown --memory-index examples/markdown/personal/Index.md --project Atlas --topic "继续"
+node skills/cognitive-bridge/scripts/cb.mjs markdown --memory-index examples/markdown/personal/Index.md --project Atlas --topic "最后一个名额如何防止超卖"
+```
+
+纯 Markdown 读取适合查看资料。有学习证据和多端进度时，可以给本地 MCP 加上 `--memory-index`。想在 Obsidian 里查看 SQL 记了什么，用 `journal` 生成单向索引。[查看接入说明、模板与 token 实测](docs/markdown-memory.md)
+
+## 轻量查询与遗漏检查
+
+普通讲解或方案权衡可以传 `view: "lite"`。系统会保留偏好、命中的知识点和证据用途，最多补一条相关背景。带练、复盘和指定记录查询会自动保留原简报。没有明确路线时，旧缺口不能说明上次学到了哪里。
+
+```bash
+node experiments/lite_demo.mjs
+```
+
+演示只使用临时数据库。本地 MCP 可加 `--view lite --audit`，让这条连接默认使用轻量查询并独立检查遗漏。检查状态单独写到标准错误。更新路线时，将上次读取的版本号填入 `expected_revision`，就能发现其他窗口的修改。[试用方法与成本实测](docs/lite-recall.md)
 
 ## 数据位置、备份与迁移
 

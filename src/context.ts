@@ -1,5 +1,12 @@
-import { projectCoach, parseTraining, unassigned } from "./project.ts";
-import { abilitySchema, goalSchema, readAttempt, importAttempt, type Focus } from "./learning.ts";
+import { projectCoach, parseTraining, unassigned, type Training } from "./project.ts";
+import {
+	abilitySchema,
+	goalSchema,
+	readAttempt,
+	scopedPass,
+	importAttempt,
+	type Focus,
+} from "./learning.ts";
 import {
 	BRIEF_NOTE_LIMITS,
 	field,
@@ -13,6 +20,7 @@ import {
 	type TargetSummary,
 } from "./core.ts";
 import { normalizeTask } from "./guide.ts";
+import { liteContext, type Brief } from "./lite.ts";
 import {
 	BRIEF_FACET_GAPS,
 	BRIEF_FACETS,
@@ -334,7 +342,7 @@ function topicMatches(
 	states: Map<number, TargetSummary>,
 	topic: string,
 	brief: boolean,
-): Array<Record<string, unknown>> {
+) {
 	const topicNorm = searchText(topic);
 	const qTokens = extractTokens(topic);
 	const scored: Array<{
@@ -478,7 +486,8 @@ function buildAnchorPool(
 			project !== null &&
 			evts.some(
 				(e) =>
-					e.project === project && (e.mode === "solo" || (e.mode === "ai" && e.signal === "used")),
+					e.project === project &&
+					((e.mode === "solo" && !scopedPass(e)) || (e.mode === "ai" && e.signal === "used")),
 			)
 				? 1
 				: 0;
@@ -578,6 +587,58 @@ function buildAnchorPool(
 	return pool;
 }
 
+// Cluster for presentation only. No semantic equivalence, closure or write is implied.
+function reviewGroups(
+	project: string,
+	states: Map<number, TargetSummary>,
+	histories: Map<number, EventRow[]>,
+	active?: number,
+) {
+	const groups = new Map<
+		string,
+		{
+			target: number;
+			ability: string;
+			hands_on: boolean;
+			count: number;
+			sample: string;
+			seq: number;
+		}
+	>();
+	for (const [id, s] of states) {
+		if (!s.open_gaps.length) continue;
+		const index = new Map((histories.get(id) ?? []).map((r) => [r.event, r]));
+		for (const gap of s.open_gaps) {
+			if (gap.project !== project) continue;
+			const row = index.get(gap.event)!;
+			const ability = readAttempt(row)?.ability ?? "unknown";
+			const key = JSON.stringify([id, ability, !!gap.work]);
+			const group = groups.get(key) ?? {
+				target: id,
+				ability,
+				hands_on: !!gap.work,
+				count: 0,
+				sample: gap.event,
+				seq: 0,
+			};
+			group.count++;
+			if ((row.seq ?? 0) >= group.seq) {
+				group.sample = row.event;
+				group.seq = row.seq ?? 0;
+			}
+			groups.set(key, group);
+		}
+	}
+	return [...groups.values()]
+		.sort((a, b) => Number(b.target === active) - Number(a.target === active) || b.seq - a.seq)
+		.map((g) => ({
+			target: g.target,
+			ability: g.ability,
+			hands_on: g.hands_on,
+			count: g.count,
+			sample: g.sample,
+		}));
+}
 function projectView(
 	project: string,
 	targets: Map<number, TargetRow>,
@@ -589,12 +650,15 @@ function projectView(
 	const chain = new Set<string>();
 	let gaps: TargetSummary["open_gaps"] = [];
 	let handsOn = 0;
+	let observedOperations = 0;
 
 	for (const [item, state] of states) {
 		gaps.push(...state.open_gaps.filter((g) => g.project === project));
 		for (const r of histories.get(item) ?? []) {
 			if (r.project) known.add(r.project);
-			if (r.mode === "solo" && r.project) {
+			if (r.project === project && r.work && readAttempt(r)?.source === "operation")
+				observedOperations++;
+			if (r.mode === "solo" && !scopedPass(r) && r.project) {
 				if (r.project === project) {
 					if (r.work) handsOn += 1;
 					if (r.work && targets.get(item)?.frame === "chain") chain.add(r.scenario);
@@ -626,7 +690,13 @@ function projectView(
 	const view = {
 		known_projects: [...known].sort(),
 		guidance,
-		project_scope: { project, hands_on: handsOn, chain_scenarios: [...chain].sort(), gaps },
+		project_scope: {
+			project,
+			hands_on: handsOn,
+			observed_operations: observedOperations || undefined,
+			chain_scenarios: [...chain].sort(),
+			gaps,
+		},
 	};
 	return { view, summary: { shown: gaps.length, total: totalGaps } };
 }
@@ -796,8 +866,9 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 	// 直接按主题调用也采用简版。无主题的旧调用保留原先的完整视图。
 	const view =
 		data.view ?? (typeof data.topic === "string" && data.topic.trim() ? "brief" : "full");
-	if (view !== "full" && view !== "brief") throw new Error("view must be full or brief");
-	const brief = view === "brief";
+	if (view !== "full" && view !== "brief" && view !== "lite")
+		throw new Error("view must be full, brief or lite");
+	const brief = view !== "full";
 	const task = normalizeTask(data.task);
 	const topic = queryText(field(data, "topic", true));
 	let domain = folded(field(data, "domain", true));
@@ -812,8 +883,32 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 		project,
 	};
 	let routeInfo: Record<string, unknown> | null = null;
-	if ("route" in data) {
-		const plan = showRoute(sql, field(data, "route"), focus);
+	// A bare project continuation may use a unique training route. Never pick by recency.
+	const practicing = task === "quiz" || task === "practice";
+	let resume: string | undefined;
+	let ambiguousRoutes: string[] = [];
+	if (
+		project &&
+		practicing &&
+		!("route" in data) &&
+		!topic &&
+		!("detail" in data) &&
+		!("find" in data) &&
+		!focus.ability &&
+		!focus.goal
+	) {
+		const candidates = sql
+			.exec("SELECT name,domain,training FROM routes WHERE training IS NOT NULL")
+			.toArray()
+			.filter(
+				(r) =>
+					(!domain || domain === r.domain) && JSON.parse(String(r.training)).project === project,
+			);
+		if (candidates.length === 1) resume = String(candidates[0].name);
+		else if (candidates.length > 1) ambiguousRoutes = candidates.map((r) => String(r.name)).sort();
+	}
+	if ("route" in data || resume) {
+		const plan = showRoute(sql, resume ?? field(data, "route"), focus, true);
 		routeInfo = plan;
 		if (domain && plan.domain !== domain) throw new Error("route outside domain");
 		if (!domain) domain = String(plan.domain);
@@ -825,10 +920,11 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 			focus.goal ??= unit.goal;
 		}
 	}
-	const practicing = task === "quiz" || task === "practice";
+	if (data.teaching !== undefined && (!project || !practicing))
+		throw new Error("teaching requires project practice or quiz");
 	if ((data.turn !== undefined || data.given_level !== undefined) && (!project || !practicing))
 		throw new Error("turn and given_level require project practice or quiz");
-	if ((focus.goal === "reference" || focus.goal === "lookup") && practicing)
+	if ((focus.goal === "reference" || focus.goal === "lookup") && practicing && !resume)
 		throw new Error("reference/lookup 不自动带练，请改用 explain 或在明确同意练习后调整本轮目标");
 	if (project && practicing) focus.goal ??= "independent";
 	const needCrossInitially =
@@ -960,7 +1056,7 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 		shownGloss = domainGloss.map(([, t]) => t);
 	}
 
-	const result: Record<string, unknown> = {
+	const result: Brief = {
 		domain,
 		task,
 		ability: focus.ability,
@@ -1025,18 +1121,79 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 		const id =
 			"detail" in data ? integer(data.detail) : routeInfo ? Number(routeInfo.current) : matched;
 		const rows = id !== undefined ? (histories.get(id) ?? []) : [];
+		if (practicing || task === "review") {
+			const groups = reviewGroups(project, states, histories, id);
+			if (groups.length) result.review_groups = brief ? groups.slice(0, 4) : groups;
+		}
 		const skillFocus = practicing
 			? { ...focus, ability: focus.ability ?? ("design" as const) }
 			: focus;
-		result.project_coach = projectCoach(
+		const coach = projectCoach(
 			data,
 			skillFocus,
 			id,
 			id !== undefined ? summarize(rows, skillFocus) : undefined,
-			routeInfo?.project
+			routeInfo?.project && routeInfo.current === id
 				? ((routeInfo.next_unit as Pick<Focus, "ability"> | undefined) ?? null)
 				: undefined,
+			routeInfo?.project && routeInfo.current === id
+				? {
+						pace: routeInfo.pace as Training["pace"],
+						unit:
+							!data.ability ||
+							(routeInfo.unit as Training["units"][number]).ability === focus.ability
+								? (routeInfo.unit as Training["units"][number])
+								: undefined,
+					}
+				: undefined,
 		);
+		result.project_coach =
+			ambiguousRoutes.length &&
+			(data.turn === undefined || data.turn === "start") &&
+			(coach.action === "try_first" || coach.action === "retry")
+				? {
+						action: "choose_route",
+						advisory: true,
+						wait: true,
+						routes: ambiguousRoutes,
+						instruction:
+							"有多条路线。先按当前对话确定路线后重查；无法区分时只问接续哪条，不猜进度或出题。",
+					}
+				: coach;
+		// Cross-ability context is restricted to a precise target and a single project.
+		// Do not expose old solutions on an initial attempt, assessment or hint.
+		if (
+			task === "review" ||
+			(task === "practice" &&
+				(coach.action === "worked_example" || coach.action === "teach_prerequisite"))
+		) {
+			const active =
+				skillFocus.ability ?? (id !== undefined ? states.get(id)?.learning.ability : undefined);
+			const seen = new Set<string>();
+			const related = [];
+			for (let i = rows.length - 1; i >= 0 && related.length < 2; i--) {
+				const row = rows[i];
+				if (row.project !== project || (domain && row.domain !== domain)) continue;
+				const a = readAttempt(row);
+				if (!a || a.ability === active || seen.has(a.ability)) continue;
+				seen.add(a.ability);
+				const basis = Array.from(row.basis);
+				related.push({
+					event: row.event,
+					at: row.at,
+					ability: a.ability,
+					source: a.source,
+					mode: scopedPass(row) ? "scoped_pass" : row.mode,
+					conditions: a.conditions,
+					exposure: a.exposure,
+					first: a.first,
+					after: a.after,
+					hint_level: a.hint_level,
+					basis: basis.slice(0, 96).join("") + (basis.length > 96 ? "…" : ""),
+				});
+			}
+			if (related.length) result.related_steps = related;
+		}
 		const legacy = unassigned(rows, focus);
 		if (legacy.length) result.unassigned_evidence = legacy;
 		if (brief) summary.project_gaps = pv.summary;
@@ -1121,6 +1278,16 @@ export function contextOp(sql: SqlLike, data: Record<string, unknown>): Record<s
 		}
 	}
 	if (brief) result.summary = summary;
+	if (view === "lite") {
+		return liteContext(data, result, (hitDomain) =>
+			sql
+				.exec(
+					"SELECT event,domain,basis,note_kind FROM events WHERE mode='note' AND withdrawn=0 AND note_kind='background' AND project='' AND domain=? ORDER BY rowid DESC LIMIT 32",
+					hitDomain,
+				)
+				.toArray(),
+		);
+	}
 	return result;
 }
 
@@ -1175,8 +1342,11 @@ export function importSnapshot(
 		eCount++;
 	}
 	for (const r of routes as Array<Record<string, unknown>>) {
+		const revision = integer(r.revision ?? 1);
+		if (revision < 1 || revision >= Number.MAX_SAFE_INTEGER)
+			throw new Error("invalid route revision");
 		sql.exec(
-			"INSERT OR IGNORE INTO routes(name,domain,goal,steps,current,training) VALUES(?,?,?,?,?,?)",
+			"INSERT OR IGNORE INTO routes(name,domain,goal,steps,current,training,revision) VALUES(?,?,?,?,?,?,?)",
 			r.name,
 			r.domain,
 			r.goal ?? "",
@@ -1190,6 +1360,7 @@ export function importSnapshot(
 							(typeof r.steps === "string" ? JSON.parse(r.steps) : r.steps).length,
 						),
 					),
+			revision,
 		);
 		rCount++;
 	}

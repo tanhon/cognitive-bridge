@@ -94,11 +94,11 @@ it("serves health, OpenAPI spec, OAuth metadata, and rejects unauthenticated API
 	expect(await health.json()).toMatchObject({
 		service: "cognitive-bridge-mcp",
 		status: "ok",
-		version: "0.7.0",
+		version: "0.8.0-dev.3",
 	});
 
 	const specRes = await exports.default.fetch("https://example.com/openapi.json");
-	expect(await specRes.clone().json()).toMatchObject({ info: { version: "0.7.0" } });
+	expect(await specRes.clone().json()).toMatchObject({ info: { version: "0.8.0-dev.3" } });
 	expect(specRes.status).toBe(200);
 	const spec = (await specRes.json()) as { openapi: string; paths: Record<string, unknown> };
 	expect(spec.openapi).toBe("3.1.0");
@@ -333,12 +333,17 @@ it("shares one unified Durable Object database across Streamable HTTP /mcp and R
 		capabilities: {},
 		clientInfo: { name: "test-client", version: "1.0.0" },
 	});
-	expect(init.result?.serverInfo).toMatchObject({ name: "cognitive-bridge", version: "0.7.0" });
-	expect(String(init.result?.instructions ?? "")).toContain("Cognitive Bridge");
-	expect(String(init.result?.instructions ?? "")).toContain("2～4 步链路位置");
+	expect(init.result?.serverInfo).toMatchObject({
+		name: "cognitive-bridge",
+		version: "0.8.0-dev.3",
+	});
+	expect(init.result?.instructions).toContain("Cognitive Bridge");
+	expect(init.result?.instructions).toContain("2～4 步链路位置");
 
 	const listed = await mcpRpc("tools/list", {}, 2);
-	const toolNames = (listed.result?.tools as Array<{ name: string }>).map((t) => t.name).sort();
+	const toolNames = ((listed.result?.tools ?? []) as Array<{ name: string }>)
+		.map((t) => t.name)
+		.sort();
 	expect(toolNames).toEqual(["cognitive_context", "cognitive_record", "cognitive_route"]);
 	expect(listed.result?.tools).toEqual(
 		expect.arrayContaining([
@@ -347,6 +352,7 @@ it("shares one unified Durable Object database across Streamable HTTP /mcp and R
 				inputSchema: expect.objectContaining({
 					properties: expect.objectContaining({
 						compare: expect.any(Object),
+						view: expect.objectContaining({ enum: expect.arrayContaining(["lite"]) }),
 						task: expect.objectContaining({ enum: expect.arrayContaining(["review"]) }),
 					}),
 				}),
@@ -435,7 +441,7 @@ it("shares one unified Durable Object database across Streamable HTTP /mcp and R
 		});
 		expect(pauseBlocks[1].text).toContain("反污染与硬暂停");
 		expect(pauseBlocks[1].text).not.toContain("冷启动提示");
-		expect(pauseBlocks[1].text.trimEnd().endsWith("回执放反馈末。")).toBe(true);
+		expect(pauseBlocks[1].text.trimEnd().endsWith("常规留档静默。")).toBe(true);
 	}
 
 	// Write via /mcp
@@ -455,7 +461,9 @@ it("shares one unified Durable Object database across Streamable HTTP /mcp and R
 		},
 		3,
 	);
-	const recPayload = JSON.parse((rec.result?.content as Array<{ text: string }>)[0].text) as {
+	const recPayload = JSON.parse(
+		((rec.result?.content ?? []) as Array<{ text: string }>)[0].text,
+	) as {
 		status: string;
 		target: number;
 	};
@@ -496,6 +504,67 @@ it("shares one unified Durable Object database across Streamable HTTP /mcp and R
 	expect(ctxJson._guide).toContain("[Cognitive Bridge · decision 执行要点]");
 	expect(ctxJson._guide).not.toContain("冷启动提示");
 
+	const liteArgs = { view: "lite", task: "decision", topic: "唯一索引兜底防重复写" };
+	const compact = await mcpRpc(
+		"tools/call",
+		{ name: "cognitive_context", arguments: liteArgs },
+		41,
+	);
+	const liteBlocks = compact.result?.content as Array<{ text: string }>;
+	expect(liteBlocks).toHaveLength(2);
+	expect(JSON.parse(liteBlocks[0].text)).toMatchObject({
+		view: "lite",
+		topic_matches: [{ id: recPayload.target }],
+	});
+	expect(liteBlocks[1].text).toContain("decision · lite");
+	const compactApi = await exports.default.fetch("https://example.com/api/context", {
+		method: "POST",
+		headers: { Authorization: "Bearer test-bearer-token", "Content-Type": "application/json" },
+		body: JSON.stringify(liteArgs),
+	});
+	expect(await compactApi.json()).toEqual({
+		...JSON.parse(liteBlocks[0].text),
+		_guide: liteBlocks[1].text,
+	});
+	const fallback = await mcpRpc(
+		"tools/call",
+		{
+			name: "cognitive_context",
+			arguments: { view: "lite", find: "只落库一行", task: "decision" },
+		},
+		42,
+	);
+	expect(fallback.result?.content).toEqual(mcpBlocks);
+
+	const routeApi = (args: Record<string, unknown>) =>
+		exports.default.fetch("https://example.com/api/route", {
+			method: "POST",
+			headers: { Authorization: "Bearer test-bearer-token", "Content-Type": "application/json" },
+			body: JSON.stringify({ name: "共享进度", ...args }),
+		});
+	const created = await routeApi({
+		domain: "数据库",
+		steps: [recPayload.target],
+		expected_revision: 0,
+	});
+	expect(await created.json()).toMatchObject({ revision: 1 });
+	const updated = await mcpRpc(
+		"tools/call",
+		{
+			name: "cognitive_route",
+			arguments: { name: "共享进度", goal: "检查并发", expected_revision: 1 },
+		},
+		43,
+	);
+	const updateBlocks = updated.result?.content as Array<{ text: string }>;
+	expect(JSON.parse(updateBlocks[0].text)).toMatchObject({
+		revision: 2,
+	});
+	const stale = await routeApi({ goal: "旧端写入", expected_revision: 1 });
+	expect(stale.status).toBe(409);
+	expect(await stale.json()).toMatchObject({ status: "conflict", revision: 2 });
+	expect(await (await routeApi({})).json()).toMatchObject({ goal: "检查并发", revision: 2 });
+
 	const projectHint = await exports.default.fetch("https://example.com/api/context", {
 		method: "POST",
 		headers: { Authorization: "Bearer test-bearer-token", "Content-Type": "application/json" },
@@ -512,6 +581,31 @@ it("shares one unified Durable Object database across Streamable HTTP /mcp and R
 		project_coach: { action: "give_one_hint", level: 2, wait: true },
 		_guide: expect.stringContaining("项目带练"),
 	});
+	const factRequest = {
+		project: "playground",
+		task: "practice",
+		turn: "hint",
+		teaching: { need: "fact", pace: "fast" },
+	};
+	const factResponse = await exports.default.fetch("https://example.com/api/context", {
+		method: "POST",
+		headers: { Authorization: "Bearer test-bearer-token", "Content-Type": "application/json" },
+		body: JSON.stringify(factRequest),
+	});
+	expect(await factResponse.json()).toMatchObject({
+		project_coach: { action: "direct_reference", wait: false },
+		_guide: expect.stringContaining("查证入口"),
+	});
+	const factRpc = await mcpRpc(
+		"tools/call",
+		{ name: "cognitive_context", arguments: factRequest },
+		49,
+	);
+	const factBlocks = factRpc.result?.content as Array<{ text: string }>;
+	expect(JSON.parse(factBlocks[0].text)).toMatchObject({
+		project_coach: { action: "direct_reference", advisory: true },
+	});
+	expect(factBlocks[1].text).not.toContain("只问这一件事");
 	const seedPromptRes = await exports.default.fetch("https://example.com/seed-prompt");
 	expect(seedPromptRes.status).toBe(200);
 	expect(await seedPromptRes.text()).toContain("认知基线草案");
@@ -1663,7 +1757,9 @@ it("enforces write guardrails: note whitelist, atomic reclassify token, (V0-W)-V
 		90,
 	);
 	expect(mcpRev.result?.isError).toBe(true);
-	const wireBody = JSON.parse((mcpRev.result?.content as Array<{ text: string }>)[0].text) as {
+	const wireBody = JSON.parse(
+		((mcpRev.result?.content ?? []) as Array<{ text: string }>)[0].text,
+	) as {
 		status: string;
 		review_token: string;
 	};
@@ -1711,7 +1807,48 @@ it("enforces write guardrails: note whitelist, atomic reclassify token, (V0-W)-V
 		91,
 	);
 	expect(mcpSaved.result?.isError).toBeFalsy();
-	expect(JSON.parse((mcpSaved.result?.content as Array<{ text: string }>)[0].text).status).toBe(
-		"saved",
-	);
+	expect(
+		JSON.parse(((mcpSaved.result?.content ?? []) as Array<{ text: string }>)[0].text).status,
+	).toBe("saved");
+});
+
+it("restores scoped evidence and reference-only advice without changing the cloud route", async () => {
+	const v = vault();
+	const r = await v.route({
+		name: "验证",
+		domain: "实训",
+		steps: [{ new: "扣减边界" }],
+		training: {
+			project: "test-shop",
+			pace: "fast",
+			units: [{ ability: "design", goal: "independent", outcome: "构造冲突", later: ["回收"] }],
+		},
+	});
+	await v.record({
+		project: "test-shop",
+		domain: "实训",
+		target: r.current,
+		event: "step",
+		mode: "solo",
+		basis: "独立给出最后一步时序",
+		scenario: "同时提交",
+		exposure: "unseen",
+		attempt: {
+			ability: "design",
+			first: "pass",
+			source: "reasoning",
+			fresh: true,
+			conditions: { decomposition: "provided", protocol: "guided" },
+		},
+	});
+	const q = { task: "practice", project: "test-shop" };
+	const before = await v.exportData();
+	expect(await v.context(q)).toMatchObject({
+		project_coach: { action: "widen_task", outcome: "构造冲突" },
+		route: { unit: { later: ["回收"] } },
+	});
+	expect(await v.context({ ...q, teaching: { need: "fact" } })).toMatchObject({
+		project_coach: { action: "direct_reference", wait: false },
+	});
+	expect(await v.exportData()).toEqual(before);
 });

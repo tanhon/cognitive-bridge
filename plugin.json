@@ -2,7 +2,7 @@
 	"name": "cognitive-bridge",
 	"displayName": "Cognitive Bridge",
 	"description": "Local-first personal cognitive archive and learning assistant backed by your own SQLite database, with optional self-hosted Cloudflare Workers cloud sync.",
-	"version": "0.7.0",
+	"version": "0.8.0-dev.3",
 	"homepage": "https://github.com/tanhon/cognitive-bridge",
 	"repository": "https://github.com/tanhon/cognitive-bridge",
 	"suggestedPrompts": [

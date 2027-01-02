@@ -4,9 +4,39 @@ import { abilitySchema, goalSchema, readAttempt, type Focus } from "./learning.t
 
 export const turnSchema = z.enum(["start", "hint", "feedback", "solution"]);
 export const givenSchema = z.number().int().min(0).max(3);
+const paceSchema = z.enum(["fast", "normal", "deep"]);
+export const teachingSchema = z.strictObject({
+	need: z
+		.enum(["reasoning", "foundation", "fact", "implementation", "stalled"])
+		.optional()
+		.describe("可推导、缺前置、查约定、会原理但不会落地、连续尝试无进展。未知省略。"),
+	branch: z
+		.enum(["main", "blocking", "optional"])
+		.optional()
+		.describe("主线、阻碍主线的前置、可延后支线。"),
+	pace: paceSchema.optional(),
+	remaining_turns: z
+		.number()
+		.int()
+		.min(0)
+		.max(1000)
+		.optional()
+		.describe("本单元剩余练习轮次。仅有约定时使用。"),
+});
+const unitSchema = z.strictObject({
+	ability: abilitySchema,
+	goal: goalSchema,
+	outcome: z.string().trim().min(1).max(180).optional().describe("可观察的结束条件，非达标证明。"),
+	later: z
+		.array(z.string().trim().min(1).max(100))
+		.max(8)
+		.optional()
+		.describe("已约定延后的专题，不算能力缺口。"),
+});
 export const trainingSchema = z.strictObject({
 	project: z.string().trim().min(1),
-	units: z.array(z.strictObject({ ability: abilitySchema, goal: goalSchema })).min(1),
+	pace: paceSchema.optional(),
+	units: z.array(unitSchema).min(1),
 });
 export type Training = z.infer<typeof trainingSchema>;
 
@@ -56,12 +86,28 @@ export function projectCoach(
 	id: number | undefined,
 	state: TargetSummary | undefined,
 	nextUnit?: Pick<Focus, "ability"> | null,
+	plan?: { unit?: z.infer<typeof unitSchema>; pace?: z.infer<typeof paceSchema> },
 ) {
 	const turn = turnSchema.optional().parse(data.turn) ?? "start";
 	const given = givenSchema.optional().parse(data.given_level);
 	if (given !== undefined && turn !== "hint") throw new Error("given_level is only for hint");
 	const ability = focus.ability ?? "design";
-	const lesson = { target: id ?? null, ability: focus.ability, goal: focus.goal };
+	if (
+		data.teaching &&
+		typeof data.teaching === "object" &&
+		("turn" in data.teaching || "given_level" in data.teaching)
+	)
+		throw new Error("turn 和 given_level 放在请求顶层，与 teaching 并列。");
+	const request = teachingSchema.optional().parse(data.teaching);
+	const pace = request?.pace ?? plan?.pace;
+	const lesson = {
+		target: id ?? null,
+		ability: focus.ability,
+		goal: focus.goal,
+		advisory: true,
+		pace,
+		outcome: plan?.unit?.outcome,
+	};
 	const end = (action: string, instruction: string) => ({
 		...lesson,
 		action,
@@ -95,6 +141,7 @@ export function projectCoach(
 	const evidence = l?.latest
 		? {
 				event: l.latest,
+				conditions: l.conditions,
 				first: l.first,
 				after: l.after,
 				state: l.state,
@@ -103,8 +150,20 @@ export function projectCoach(
 				historical_only: l.historical_only,
 			}
 		: undefined;
+	// These are reversible suggestions. A read never advances a route or certifies success.
+	const suggest = (action: string, reason: string, instruction: string) => ({
+		...end(action, instruction),
+		reason,
+		last_recorded: evidence,
+	});
 	if (turn === "feedback") {
 		const passed = l?.practice === "pause" && l.state === "independent";
+		if (request?.remaining_turns === 0)
+			return suggest(
+				"wrap_up",
+				"budget",
+				"先反馈本轮，区分独立、借助和未验证。列出下次主线入口，不加题，不改变成绩。",
+			);
 		return {
 			...end(
 				"feedback",
@@ -114,10 +173,43 @@ export function projectCoach(
 			suggested_ability: passed ? nextAbility : undefined,
 		};
 	}
+	if (request?.remaining_turns === 0)
+		return suggest(
+			"wrap_up",
+			"budget",
+			"本轮不加练。回应眼前困惑，总结已有证据和未验证部分，留下主线入口。不自动过关。",
+		);
+	if (request?.branch === "optional" && pace !== "deep")
+		return suggest(
+			"return_to_main",
+			"optional",
+			"简答支线疑问，点出与主线的关系后收束。可留待选专题，不设必练或达标要求。",
+		);
+	if (request?.need === "fact")
+		return suggest(
+			"direct_reference",
+			"fact",
+			"直给约定、语法与查证入口，允许查阅。不要把猜 API 当独立推理，不加题。",
+		);
+	if (request?.need === "foundation")
+		return suggest(
+			"teach_prerequisite",
+			"foundation",
+			"补足阻塞当前步骤的一个前置知识，用不同小例示范，再接回主线。先不反问。",
+		);
+	if (request?.need === "implementation" || request?.need === "stalled")
+		return suggest(
+			"worked_example",
+			request.need,
+			"保留用户已提出的思路。用不同业务示范缺少的最小步骤，不给原题成品。回到原问题时记录实际帮助。",
+		);
 	if (turn === "hint") {
 		if (given === 3)
 			return {
-				...end("hold", "已点明机制。停在用户卡住的一步，等他尝试或明确要完整方案。"),
+				...end(
+					"hold",
+					"已点明机制，保留尝试机会。连续卡住可改用 teaching.need=stalled 示范相邻小例。",
+				),
 				wait: true,
 			};
 		const level = (given ?? 0) + 1;
@@ -131,6 +223,16 @@ export function projectCoach(
 			),
 			last_recorded: evidence,
 			suggested_ability: l.practice === "pause" ? nextAbility : undefined,
+		};
+	if (l?.state === "scoped_pass" && !l.unclassified_contact)
+		return {
+			...lesson,
+			action: "widen_task",
+			level: 0,
+			wait: true,
+			last_recorded: evidence,
+			instruction:
+				"已见局部表现。给一个可独立处理的小需求和验收条件，让用户自行拆解或脱离资料尝试。不要代拆步骤。",
 		};
 	const assistedPass =
 		l?.state !== "self_report" &&
@@ -160,6 +262,9 @@ export function projectCoach(
 		// A target for fading assistance, never a reason to supply it before the learner asks.
 		hint_target: previous === undefined ? undefined : Math.max(0, previous - 1),
 		instruction:
+			(pace === "fast" || request?.remaining_turns === 1
+				? "集中验证主线的一项关键判断，不开新支线。"
+				: "") +
 			(vary ? "换不能照抄的新例，保留要核对的那一步。" : "") +
 			(l?.state === "rule_error"
 				? "用只改一个条件的反例核对原判断。"
